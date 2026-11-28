@@ -153,9 +153,6 @@ async fn run_server_process(
                         }
                         let _ = ack_tx.send(Ok(()));
                     }
-                    ProcessSurfaceCommand::ReconcileAdminSurfaces => {
-                        admin_surfaces.reconcile().await?;
-                    }
                 }
             }
             result = wait_for_runtime_completion(&server) => {

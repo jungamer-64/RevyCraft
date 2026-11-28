@@ -1,5 +1,5 @@
 use crate::process_surfaces::{
-    PausedAdminSurfaceInstance, PausedAdminSurfaceResource, ProcessSurfaceCommand,
+    PausedAdminSurfaceInstance, PausedAdminSurfaceResource,
 };
 use mc_plugin_abi::host::AdminSurfaceHostApiV9;
 use mc_plugin_abi::raw::{ByteSlice, OwnedBuffer, PluginStatus, Utf8Slice};
@@ -11,7 +11,6 @@ use std::collections::{BTreeMap, HashMap};
 use std::ffi::c_void;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use tokio::sync::mpsc;
 
 #[cfg(unix)]
 use std::os::fd::RawFd;
@@ -48,7 +47,6 @@ struct TrackedSurface {
 struct SharedAdminSurfaceHostContext {
     control_plane: AdminControlPlaneHandle,
     runtime_handle: tokio::runtime::Handle,
-    surface_control_tx: mpsc::Sender<ProcessSurfaceCommand>,
     process_resources: Mutex<HashMap<String, AdminSurfaceResource>>,
     handoff_resources: Mutex<HashMap<String, HashMap<String, AdminSurfaceResource>>>,
 }
@@ -62,64 +60,16 @@ impl AdminSurfaceSupervisor {
     pub(crate) fn new(
         server: Arc<ServerSupervisor>,
         control_plane: AdminControlPlaneHandle,
-        surface_control_tx: mpsc::Sender<ProcessSurfaceCommand>,
     ) -> Self {
         Self {
             server,
             shared_context: Arc::new(SharedAdminSurfaceHostContext {
                 control_plane,
                 runtime_handle: tokio::runtime::Handle::current(),
-                surface_control_tx,
                 process_resources: Mutex::new(init_process_resources()),
                 handoff_resources: Mutex::new(HashMap::new()),
             }),
             state: SupervisorState::Inactive,
-        }
-    }
-
-    pub(crate) async fn reconcile(&mut self) -> Result<(), RuntimeError> {
-        let desired = self.server.current_admin_surfaces().await;
-        match &mut self.state {
-            SupervisorState::Paused(_) => Err(RuntimeError::Config(
-                "cannot reconcile admin surfaces while they are paused for upgrade".to_string(),
-            )),
-            SupervisorState::Inactive => {
-                let mut active = HashMap::new();
-                for selection in desired {
-                    start_surface(&self.shared_context, &mut active, selection)?;
-                }
-                self.state = if active.is_empty() {
-                    SupervisorState::Inactive
-                } else {
-                    SupervisorState::Active(active)
-                };
-                Ok(())
-            }
-            SupervisorState::Active(active) => {
-                let mut next = HashMap::new();
-                for selection in desired {
-                    let key = selection.instance_id.clone();
-                    if let Some(current) = active.remove(&key)
-                        && same_surface(&current, &selection)
-                    {
-                        next.insert(key, current);
-                        continue;
-                    }
-                    if let Some(previous) = active.remove(&key) {
-                        shutdown_surface(previous)?;
-                    }
-                    start_surface(&self.shared_context, &mut next, selection)?;
-                }
-                for (_, obsolete) in active.drain() {
-                    shutdown_surface(obsolete)?;
-                }
-                self.state = if next.is_empty() {
-                    SupervisorState::Inactive
-                } else {
-                    SupervisorState::Active(next)
-                };
-                Ok(())
-            }
         }
     }
 
@@ -409,12 +359,6 @@ unsafe extern "C" fn host_release_context(context: *mut c_void) {
 }
 
 impl SharedAdminSurfaceHostContext {
-    fn schedule_reconcile(&self) {
-        let _ = self
-            .surface_control_tx
-            .try_send(ProcessSurfaceCommand::ReconcileAdminSurfaces);
-    }
-
     fn take_instance_handoff_resources(
         &self,
         instance_id: &str,
@@ -495,9 +439,6 @@ unsafe extern "C" fn host_execute(
     ) {
         response => response,
     };
-    if matches!(response, plugin_admin::AdminResponse::ReloadRuntime(_)) {
-        context.shared.schedule_reconcile();
-    }
     match serde_json::to_vec(&response) {
         Ok(bytes) => {
             write_owned_buffer(output, bytes);

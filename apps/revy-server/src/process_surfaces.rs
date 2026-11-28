@@ -28,5 +28,4 @@ pub(crate) enum ProcessSurfaceCommand {
         paused: PausedProcessSurfaces,
         ack_tx: oneshot::Sender<Result<(), RuntimeError>>,
     },
-    ReconcileAdminSurfaces,
 }
