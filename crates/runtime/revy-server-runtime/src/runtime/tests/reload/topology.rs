@@ -75,7 +75,8 @@ async fn synthetic_tcp_transport_session() -> Result<
 }
 
 #[tokio::test]
-async fn topology_reload_manual_inline_updates_protocol_topology() -> Result<(), RuntimeError> {
+async fn topology_reload_preserves_protocol_artifact_until_full_reload() -> Result<(), RuntimeError>
+{
     let temp_dir = tempdir()?;
     let dist_dir = temp_dir.path().join("runtime").join("plugins");
     let harness =
@@ -113,6 +114,17 @@ async fn topology_reload_manual_inline_updates_protocol_topology() -> Result<(),
         .map_err(|error| RuntimeError::Config(error.to_string()))?;
 
     let result = server.reload_runtime_topology().await?;
+    assert_eq!(
+        result.activated_generation_id,
+        before_generation.generation_id
+    );
+    assert!(result.reconfigured_adapter_ids.is_empty());
+    let adapter = active_protocol_registry(&server)
+        .resolve_adapter(JE_5_ADAPTER_ID)
+        .expect("topology reload keeps the active adapter");
+    assert_eq!(adapter.descriptor().protocol_number, before_protocol_number);
+
+    let result = server.reload_runtime_full().await?.topology;
     assert_ne!(
         result.activated_generation_id,
         before_generation.generation_id
