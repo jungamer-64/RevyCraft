@@ -4,6 +4,7 @@ use crate::common::{
 };
 use crate::support::TestResult;
 use mc_plugin_admin_grpc::admin::{ReloadRuntimeRequest, RuntimeReloadMode};
+use std::fmt::Write as _;
 use std::fs;
 use std::net::{SocketAddr, TcpListener};
 use std::time::Duration;
@@ -26,28 +27,34 @@ async fn full_reload_rejects_unavailable_admin_listener_before_publication() -> 
             false,
         )?;
 
-        let error = tokio::time::timeout(
+        let rejected = tokio::time::timeout(
             READY_TIMEOUT,
             client.reload_runtime(authorized_request(ReloadRuntimeRequest {
                 mode: RuntimeReloadMode::Full as i32,
             })),
         )
-        .await?
-        .expect_err("occupied admin listener must abort the full reload");
-        assert!(
-            error
-                .message()
-                .contains("failed to bind admin TCP listener")
-        );
+        .await?;
+        let Err(error) = rejected else {
+            return Err("occupied admin listener did not abort the full reload".into());
+        };
+        if !error
+            .message()
+            .contains("failed to bind admin TCP listener")
+        {
+            return Err(error.into());
+        }
         let current = fetch_status(&mut client).await?;
-        assert_eq!(current.motd, previous.motd);
-        assert_eq!(current.last_cutover, previous.last_cutover);
+        if current.motd != previous.motd || current.last_cutover != previous.last_cutover {
+            return Err("failed listener bind published a runtime epoch".into());
+        }
 
         // Changing the surface config path can reuse the live socket at the same address.
         replace_admin_config(&server, server.grpc_addr, "admin-reload-reused", false)?;
         reload_runtime(&mut client, RuntimeReloadMode::Full).await?;
         let mut next = wait_for_grpc_client(server.grpc_addr, READY_TIMEOUT).await?;
-        assert_eq!(fetch_status(&mut next).await?.motd, "admin-reload-reused");
+        if fetch_status(&mut next).await?.motd != "admin-reload-reused" {
+            return Err("same-port reload did not publish the new configuration".into());
+        }
         Ok(())
     }
     .await;
@@ -78,7 +85,9 @@ async fn watch_reload_moves_admin_listener_with_the_runtime_epoch() -> TestResul
             }
         })
         .await?;
-        assert_eq!(fetch_status(&mut next).await?.motd, "admin-watch-candidate");
+        if fetch_status(&mut next).await?.motd != "admin-watch-candidate" {
+            return Err("watch listener became ready without the new runtime configuration".into());
+        }
         crate::common::wait_for_tcp_closed(server.grpc_addr, READY_TIMEOUT)?;
         Ok(())
     }
@@ -102,9 +111,20 @@ fn replace_admin_config(
         fs::read_to_string(grpc_file)?.replace(&server.grpc_addr.to_string(), &address.to_string()),
     )?;
     let server_file = runtime.join("server.toml");
-    let config = fs::read_to_string(&server_file)?
-        .replace("admin-grpc.toml", "admin-grpc-next.toml")
-        .replace("admin-reload-original", motd);
+    let config = fs::read_to_string(&server_file)?;
+    let mut rewritten = String::with_capacity(config.len());
+    for line in config.lines() {
+        if line.starts_with("motd = ") {
+            writeln!(rewritten, "motd = {motd:?}")?;
+        } else {
+            writeln!(
+                rewritten,
+                "{}",
+                line.replace("admin-grpc.toml", "admin-grpc-next.toml")
+            )?;
+        }
+    }
+    let config = rewritten;
     let config = if watch {
         config.replacen("reload_watch = false", "reload_watch = true", 1)
     } else {
