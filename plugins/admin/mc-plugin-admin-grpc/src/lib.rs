@@ -185,37 +185,32 @@ impl RustAdminSurfacePlugin for GrpcAdminSurfacePlugin {
         instance_id: &str,
         host: SdkAdminSurfaceHost<'_>,
     ) -> Result<AdminSurfacePauseView, String> {
-        let state = self
+        let mut instances = self
             .instances
             .lock()
-            .expect("admin-surface grpc mutex should not be poisoned")
-            .remove(instance_id)
-            .ok_or_else(|| format!("gRPC admin surface `{instance_id}` is not active"))?;
-        let (config, handle) = match state {
-            GrpcSurfaceInstanceState::Active { config, handle } => (config, handle),
-            GrpcSurfaceInstanceState::Paused { config, handle } => {
-                self.instances
-                    .lock()
-                    .expect("admin-surface grpc mutex should not be poisoned")
-                    .insert(
-                        instance_id.to_string(),
-                        GrpcSurfaceInstanceState::Paused { config, handle },
-                    );
-                return Err(format!(
-                    "gRPC admin surface `{instance_id}` is already paused"
-                ));
-            }
+            .expect("admin-surface grpc mutex should not be poisoned");
+        let Some(GrpcSurfaceInstanceState::Active { handle, .. }) = instances.get(instance_id)
+        else {
+            return Err(format!("gRPC admin surface `{instance_id}` is not active"));
         };
-        let listener_resource =
-            listener_resource_from_tcp_listener(handle.export_handoff_listener()?)?;
+        let listener = handle.handoff_listener.try_clone().map_err(|error| {
+            format!("failed to duplicate admin gRPC listener for handoff: {error}")
+        })?;
+        let listener_resource = listener_resource_from_tcp_listener(listener)?;
         host.publish_handoff_resource(TCP_LISTENER_RESOURCE, &listener_resource)?;
-        self.instances
-            .lock()
-            .expect("admin-surface grpc mutex should not be poisoned")
-            .insert(
-                instance_id.to_string(),
-                GrpcSurfaceInstanceState::Paused { config, handle },
+        handle.set_admission(false);
+
+        let Some(GrpcSurfaceInstanceState::Active { config, handle }) =
+            instances.remove(instance_id)
+        else {
+            unreachable!(
+                "the locked instance remains active until it is moved into the paused state"
             );
+        };
+        instances.insert(
+            instance_id.to_string(),
+            GrpcSurfaceInstanceState::Paused { config, handle },
+        );
         Ok(AdminSurfacePauseView {
             resume_payload: Vec::new(),
         })
@@ -672,14 +667,6 @@ impl AdminGrpcServerHandle {
                 local_addr: self.local_addr.to_string(),
             }],
         }
-    }
-
-    fn export_handoff_listener(&self) -> Result<std::net::TcpListener, String> {
-        let listener = self.handoff_listener.try_clone().map_err(|error| {
-            format!("failed to duplicate admin gRPC listener for handoff: {error}")
-        })?;
-        self.set_admission(false);
-        Ok(listener)
     }
 
     fn set_admission(&self, accepting: bool) {
