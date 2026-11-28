@@ -6,7 +6,6 @@ use super::{
     PluginPackage, RuntimeError, RuntimeSelectionConfig, StorageProfileId, ensure_known_profiles,
     ensure_profile_known,
 };
-use crate::config::PluginBufferLimits;
 use crate::registry::LoadedPluginSet;
 
 impl PluginHost {
@@ -146,6 +145,7 @@ impl PluginHost {
                 self.failures.handle_candidate_failure(
                     PluginKind::Gameplay,
                     stage,
+                    config.failure_matrix().gameplay,
                     &package.plugin_id,
                     identity,
                     &reason,
@@ -190,7 +190,7 @@ impl PluginHost {
         storage: &mut HashMap<StorageProfileId, ManagedStoragePlugin>,
         package: &PluginPackage,
         storage_profile: &StorageProfileId,
-        buffer_limits: PluginBufferLimits,
+        config: &RuntimeSelectionConfig,
         stage: PluginFailureStage,
         clear_failure_state: bool,
     ) -> Result<(), RuntimeError> {
@@ -202,7 +202,10 @@ impl PluginHost {
         {
             return Ok(());
         }
-        let generation = match self.loader.load_storage_generation(package, buffer_limits) {
+        let generation = match self
+            .loader
+            .load_storage_generation(package, config.buffer_limits)
+        {
             Ok(generation) => Arc::new(generation),
             Err(error) => {
                 let reason = error.to_string();
@@ -214,6 +217,7 @@ impl PluginHost {
                 self.failures.handle_candidate_failure(
                     PluginKind::Storage,
                     stage,
+                    config.failure_matrix().storage,
                     &package.plugin_id,
                     identity,
                     &reason,
@@ -253,7 +257,7 @@ impl PluginHost {
         auth: &mut HashMap<AuthProfileId, ManagedAuthPlugin>,
         package: &PluginPackage,
         requested_profiles: &HashSet<AuthProfileId>,
-        buffer_limits: PluginBufferLimits,
+        config: &RuntimeSelectionConfig,
         stage: PluginFailureStage,
         clear_failure_state: bool,
     ) -> Result<(), RuntimeError> {
@@ -265,7 +269,10 @@ impl PluginHost {
         {
             return Ok(());
         }
-        let generation = match self.loader.load_auth_generation(package, buffer_limits) {
+        let generation = match self
+            .loader
+            .load_auth_generation(package, config.buffer_limits)
+        {
             Ok(generation) => Arc::new(generation),
             Err(error) => {
                 let reason = error.to_string();
@@ -277,6 +284,7 @@ impl PluginHost {
                 self.failures.handle_candidate_failure(
                     PluginKind::Auth,
                     stage,
+                    config.failure_matrix().auth,
                     &package.plugin_id,
                     identity,
                     &reason,
@@ -349,6 +357,7 @@ impl PluginHost {
                 self.failures.handle_candidate_failure(
                     PluginKind::AdminSurface,
                     stage,
+                    config.failure_matrix().admin_surface,
                     &package.plugin_id,
                     identity,
                     &reason,
@@ -449,7 +458,7 @@ impl PluginHost {
                 &mut storage,
                 package,
                 &self.bootstrap_config.storage_profile,
-                config.buffer_limits,
+                config,
                 stage,
                 false,
             )?;
@@ -464,7 +473,12 @@ impl PluginHost {
         config: &RuntimeSelectionConfig,
         stage: PluginFailureStage,
     ) -> Result<HashMap<AuthProfileId, ManagedAuthPlugin>, RuntimeError> {
-        let requested = Self::requested_auth_profiles(&Self::runtime_auth_profiles(config))?;
+        let required = Self::requested_auth_profiles(&Self::runtime_auth_profiles(config))?;
+        let mut requested = required.clone();
+        // Topology can enable Bedrock using the already staged auth generation.
+        if !config.bedrock_auth_profile.as_str().is_empty() {
+            requested.insert(config.bedrock_auth_profile.clone());
+        }
         let allowlist = config
             .plugin_allowlist
             .as_ref()
@@ -481,17 +495,10 @@ impl PluginHost {
             {
                 continue;
             }
-            self.load_requested_auth_plugin(
-                &mut auth,
-                package,
-                &requested,
-                config.buffer_limits,
-                stage,
-                false,
-            )?;
+            self.load_requested_auth_plugin(&mut auth, package, &requested, config, stage, false)?;
         }
 
-        ensure_known_profiles(&auth, &requested, "auth")?;
+        ensure_known_profiles(&auth, &required, "auth")?;
         Ok(auth)
     }
 
@@ -595,11 +602,11 @@ impl PluginHost {
         &self,
         storage_profile: &StorageProfileId,
     ) -> Result<(), RuntimeError> {
-        let allowlist = self
-            .current_runtime_selection()
+        let config = self.current_runtime_selection();
+        let allowlist = config
             .plugin_allowlist
-            .map(|entries| entries.into_iter().collect::<HashSet<_>>());
-        let buffer_limits = self.current_runtime_selection().buffer_limits;
+            .as_ref()
+            .map(|entries| entries.iter().cloned().collect::<HashSet<_>>());
         let catalog = self.protocol_catalog()?;
         let mut storage = self
             .storage
@@ -620,7 +627,7 @@ impl PluginHost {
                 &mut storage,
                 package,
                 storage_profile,
-                buffer_limits,
+                &config,
                 PluginFailureStage::Boot,
                 true,
             )?;
@@ -628,57 +635,6 @@ impl PluginHost {
 
         let result = ensure_profile_known(&storage, storage_profile, "storage");
         drop(storage);
-        result
-    }
-
-    /// Activates the requested auth profiles.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when no profiles are requested, when a requested profile cannot be
-    /// loaded, is duplicated, or is unknown.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the auth plugin registry mutex is poisoned.
-    pub(crate) fn activate_auth_profiles(
-        &self,
-        auth_profiles: &[AuthProfileId],
-    ) -> Result<(), RuntimeError> {
-        let requested = Self::requested_auth_profiles(auth_profiles)?;
-        let allowlist = self
-            .current_runtime_selection()
-            .plugin_allowlist
-            .map(|entries| entries.into_iter().collect::<HashSet<_>>());
-        let buffer_limits = self.current_runtime_selection().buffer_limits;
-        let catalog = self.protocol_catalog()?;
-        let mut auth = self
-            .auth
-            .lock()
-            .expect("plugin host mutex should not be poisoned");
-        auth.clear();
-
-        for package in catalog.packages() {
-            if package.plugin_kind != PluginKind::Auth {
-                continue;
-            }
-            if let Some(allowlist) = allowlist.as_ref()
-                && !allowlist.contains(&package.plugin_id)
-            {
-                continue;
-            }
-            self.load_requested_auth_plugin(
-                &mut auth,
-                package,
-                &requested,
-                buffer_limits,
-                PluginFailureStage::Boot,
-                true,
-            )?;
-        }
-
-        let result = ensure_known_profiles(&auth, &requested, "auth");
-        drop(auth);
         result
     }
 
@@ -739,7 +695,14 @@ impl PluginHost {
     ) -> Result<(), RuntimeError> {
         self.activate_gameplay_profiles(config)?;
         self.activate_storage_profile(&self.bootstrap_config.storage_profile)?;
-        self.activate_auth_profiles(&Self::runtime_auth_profiles(config))?;
+        let auth = self.prepare_auth_profiles(config, PluginFailureStage::Boot)?;
+        for managed in auth.values() {
+            self.failures.clear_plugin_state(&managed.package.plugin_id);
+        }
+        *self
+            .auth
+            .lock()
+            .expect("plugin host mutex should not be poisoned") = auth;
         self.activate_admin_surface_profiles(config)
     }
 

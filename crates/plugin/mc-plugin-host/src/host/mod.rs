@@ -345,16 +345,8 @@ impl RuntimePluginHost for PluginHost {
         Self::commit_runtime_selection(self, prepared);
     }
 
-    fn prepare_protocol_topology_for_reload(
-        &self,
-    ) -> Result<RuntimeProtocolTopologyCandidate, RuntimeError> {
-        let config = self.current_runtime_selection();
-        let prepared = self.prepare_protocol_topology_for_reload(&config)?;
-        let requires_protocol_swap = self.requires_protocol_swap(&config, &prepared);
-        Ok(RuntimeProtocolTopologyCandidate::new(
-            prepared,
-            requires_protocol_swap,
-        ))
+    fn active_protocol_topology(&self) -> Result<RuntimeProtocolTopologyCandidate, RuntimeError> {
+        self.current_protocol_topology_candidate()
     }
 
     fn activate_protocol_topology(&self, candidate: RuntimeProtocolTopologyCandidate) {

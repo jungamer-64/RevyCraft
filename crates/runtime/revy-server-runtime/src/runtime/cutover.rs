@@ -224,7 +224,7 @@ impl RuntimeServer {
                 reload_host.stage_runtime_artifacts()?,
                 &context,
             )?),
-            RuntimeReloadMode::Topology | RuntimeReloadMode::Full => {
+            RuntimeReloadMode::Full => {
                 let selection_view = candidate_config.plugin_host_runtime_selection_view();
                 let selection_config =
                     mc_plugin_host::config::RuntimeSelectionConfig::from(&selection_view);
@@ -233,7 +233,7 @@ impl RuntimeServer {
                     &context,
                 )?)
             }
-            RuntimeReloadMode::Core => None,
+            RuntimeReloadMode::Topology | RuntimeReloadMode::Core => None,
         };
         let loaded_plugins = prepared_plugins.as_ref().map_or_else(
             || active.selection.loaded_plugins.clone(),
@@ -244,14 +244,6 @@ impl RuntimeServer {
             loaded_plugins,
             &context.gameplay_sessions,
         )?;
-        let current_protocol_topology;
-        let protocol_topology: &RuntimeProtocolTopologyCandidate =
-            if let Some(prepared) = prepared_plugins.as_ref() {
-                prepared.protocol_topology()
-            } else {
-                current_protocol_topology = reload_host.prepare_protocol_topology_for_reload()?;
-                &current_protocol_topology
-            };
         let prepared_topology = if mode == RuntimeReloadMode::Core {
             let mut candidate_generation = (*active.topology).clone();
             candidate_generation.config = candidate_config.clone();
@@ -265,6 +257,14 @@ impl RuntimeServer {
                 },
             }
         } else {
+            let current_protocol_topology;
+            let protocol_topology: &RuntimeProtocolTopologyCandidate =
+                if let Some(prepared) = prepared_plugins.as_ref() {
+                    prepared.protocol_topology()
+                } else {
+                    current_protocol_topology = reload_host.active_protocol_topology()?;
+                    &current_protocol_topology
+                };
             self.topology_resources
                 .prepare_generation_reload(
                     &active.topology,

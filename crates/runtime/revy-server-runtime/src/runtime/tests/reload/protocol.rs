@@ -30,6 +30,12 @@ async fn protocol_reload_updates_generation_and_preserves_live_sessions() -> Res
         )
         .map_err(|error| RuntimeError::Config(error.to_string()))?;
 
+    server.reload_runtime_topology().await?;
+    let adapter = active_protocol_registry(&server)
+        .resolve_adapter(JE_5_ADAPTER_ID)
+        .expect("runtime should still resolve the adapter after topology reload");
+    assert_eq!(adapter.plugin_generation_id(), Some(before_generation));
+
     let reloaded = server.reload_runtime_artifacts().await?.reloaded_plugin_ids;
     assert!(
         reloaded

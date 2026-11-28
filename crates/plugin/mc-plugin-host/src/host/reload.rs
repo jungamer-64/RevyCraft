@@ -455,7 +455,7 @@ impl ProfileArtifactKindOps for AdminSurfaceArtifactOps {
 }
 
 impl PluginHost {
-    fn current_protocol_topology_candidate(
+    pub(crate) fn current_protocol_topology_candidate(
         &self,
     ) -> Result<RuntimeProtocolTopologyCandidate, RuntimeError> {
         let protocols = self
@@ -710,6 +710,7 @@ impl PluginHost {
                     self.failures.handle_candidate_failure(
                         Ops::KIND,
                         PluginFailureStage::Reload,
+                        self.failures.action_for_kind(Ops::KIND),
                         &plugin_id,
                         identity,
                         &error.to_string(),
@@ -723,6 +724,7 @@ impl PluginHost {
                 self.failures.handle_candidate_failure(
                     Ops::KIND,
                     PluginFailureStage::Reload,
+                    self.failures.action_for_kind(Ops::KIND),
                     &plugin_id,
                     identity,
                     &Ops::profile_change_message(&plugin_id, &profile_id, next_profile_id),
@@ -760,6 +762,7 @@ impl PluginHost {
                 self.failures.handle_candidate_failure(
                     Ops::KIND,
                     PluginFailureStage::Reload,
+                    self.failures.action_for_kind(Ops::KIND),
                     &update.plugin_id,
                     update.identity.clone(),
                     &Ops::validation_failure_message(managed, &update),
@@ -834,6 +837,7 @@ impl PluginHost {
                     self.failures.handle_candidate_failure(
                         PluginKind::Protocol,
                         PluginFailureStage::Reload,
+                        self.failures.action_for_kind(PluginKind::Protocol),
                         &managed.package.plugin_id,
                         identity,
                         &error.to_string(),
@@ -877,6 +881,7 @@ impl PluginHost {
                 self.failures.handle_candidate_failure(
                     PluginKind::Protocol,
                     PluginFailureStage::Reload,
+                    self.failures.action_for_kind(PluginKind::Protocol),
                     &update.plugin_id,
                     update.identity,
                     "protocol topology changed during reload",
@@ -888,6 +893,7 @@ impl PluginHost {
                 self.failures.handle_candidate_failure(
                     PluginKind::Protocol,
                     PluginFailureStage::Reload,
+                    self.failures.action_for_kind(PluginKind::Protocol),
                     &update.plugin_id,
                     update.identity,
                     "protocol session migration failed",
@@ -1028,52 +1034,46 @@ impl PluginHost {
         &self,
         config: &RuntimeSelectionConfig,
     ) -> Result<StagedRuntimeSelection, RuntimeError> {
-        let previous_matrix = self.current_runtime_selection().failure_matrix();
-        self.failures.update_matrix(config.failure_matrix());
-        let staged = (|| {
-            let protocols = self.prepare_protocol_topology_for_reload(config)?;
-            let gameplay = self.prepare_gameplay_profiles(config, PluginFailureStage::Reload)?;
-            let storage = self.prepare_storage_profiles(config, PluginFailureStage::Reload)?;
-            let auth = self.prepare_auth_profiles(config, PluginFailureStage::Reload)?;
-            let admin_surface =
-                self.prepare_admin_surface_profiles(config, PluginFailureStage::Reload)?;
+        let protocols = self.prepare_protocol_topology_for_reload(config)?;
+        let gameplay = self.prepare_gameplay_profiles(config, PluginFailureStage::Reload)?;
+        let storage = self.prepare_storage_profiles(config, PluginFailureStage::Reload)?;
+        let auth = self.prepare_auth_profiles(config, PluginFailureStage::Reload)?;
+        let admin_surface =
+            self.prepare_admin_surface_profiles(config, PluginFailureStage::Reload)?;
 
-            let loaded_plugins = Self::loaded_plugin_set_from_parts(
-                protocols.registry.clone(),
-                &gameplay,
-                &storage,
-                &auth,
-                &admin_surface,
-            );
-            let reloaded_plugin_ids = self.collect_fresh_reloaded_plugin_ids(
-                &protocols,
-                &gameplay,
-                &storage,
-                &auth,
-                &admin_surface,
-            );
+        let loaded_plugins = Self::loaded_plugin_set_from_parts(
+            protocols.registry.clone(),
+            &gameplay,
+            &storage,
+            &auth,
+            &admin_surface,
+        );
+        let reloaded_plugin_ids = self.collect_fresh_reloaded_plugin_ids(
+            &protocols,
+            &gameplay,
+            &storage,
+            &auth,
+            &admin_surface,
+        );
 
-            Ok(StagedRuntimeSelection::new(
-                loaded_plugins,
-                reloaded_plugin_ids,
-                RuntimeProtocolTopologyCandidate::new(
-                    protocols.clone(),
-                    self.requires_protocol_swap(config, &protocols),
-                ),
-                RuntimeSelectionStage::Prepared(PreparedRuntimeSelectionState::Fresh(
-                    PreparedFreshRuntimeSelection {
-                        candidate_config: config.clone(),
-                        protocols,
-                        gameplay,
-                        storage,
-                        auth,
-                        admin_surface,
-                    },
-                )),
-            ))
-        })();
-        self.failures.update_matrix(previous_matrix);
-        staged
+        Ok(StagedRuntimeSelection::new(
+            loaded_plugins,
+            reloaded_plugin_ids,
+            RuntimeProtocolTopologyCandidate::new(
+                protocols.clone(),
+                self.requires_protocol_swap(config, &protocols),
+            ),
+            RuntimeSelectionStage::Prepared(PreparedRuntimeSelectionState::Fresh(
+                PreparedFreshRuntimeSelection {
+                    candidate_config: config.clone(),
+                    protocols,
+                    gameplay,
+                    storage,
+                    auth,
+                    admin_surface,
+                },
+            )),
+        ))
     }
 
     pub(crate) fn prepare_runtime_selection(

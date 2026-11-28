@@ -442,9 +442,8 @@ pub trait RuntimePluginHost: Send + Sync {
     ///
     /// Returns [`PluginHostError`] when a candidate protocol topology cannot be
     /// prepared for activation.
-    fn prepare_protocol_topology_for_reload(
-        &self,
-    ) -> Result<RuntimeProtocolTopologyCandidate, PluginHostError>;
+    fn active_protocol_topology(&self)
+    -> Result<RuntimeProtocolTopologyCandidate, PluginHostError>;
 
     fn activate_protocol_topology(&self, candidate: RuntimeProtocolTopologyCandidate);
 

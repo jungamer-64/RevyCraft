@@ -303,11 +303,12 @@ impl PluginFailureDispatch {
         &self,
         kind: PluginKind,
         stage: PluginFailureStage,
+        action: PluginFailureAction,
         plugin_id: &str,
         identity: ArtifactIdentity,
         reason: &str,
     ) -> Result<(), RuntimeError> {
-        match self.action_for_kind(kind) {
+        match action {
             PluginFailureAction::Skip => Ok(()),
             PluginFailureAction::Quarantine => {
                 let modified_at_ms = system_time_ms(identity.modified_at);

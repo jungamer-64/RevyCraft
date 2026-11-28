@@ -64,6 +64,7 @@ impl PluginHost {
                     self.failures.handle_candidate_failure(
                         PluginKind::Protocol,
                         stage,
+                        config.failure_matrix().protocol,
                         &package.plugin_id,
                         identity,
                         &reason,
