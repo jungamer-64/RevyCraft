@@ -685,21 +685,23 @@ impl AdminSurfaceGeneration {
         }
     }
 
-    pub(crate) fn start(
+    pub(crate) fn prepare(
         &self,
         instance_id: &str,
         surface_config_path: Option<&std::path::Path>,
         host_api: AdminSurfaceHostApiV9,
     ) -> Result<AdminSurfaceStatusView, String> {
         match self.invoke(
-            &AdminSurfaceRequest::Start {
+            &AdminSurfaceRequest::Prepare {
                 instance_id: instance_id.to_string(),
                 surface_config_path: surface_config_path.map(|path| path.display().to_string()),
             },
             host_api,
         )? {
-            AdminSurfaceResponse::Started(status) => Ok(status),
-            other => Err(format!("unexpected admin-surface start payload: {other:?}")),
+            AdminSurfaceResponse::Prepared(status) => Ok(status),
+            other => Err(format!(
+                "unexpected admin-surface prepare payload: {other:?}"
+            )),
         }
     }
 
@@ -741,18 +743,20 @@ impl AdminSurfaceGeneration {
         }
     }
 
-    pub(crate) fn activate_after_upgrade_commit(
+    pub(crate) fn set_admission(
         &self,
         instance_id: &str,
         host_api: AdminSurfaceHostApiV9,
+        accepting: bool,
     ) -> Result<(), String> {
         match self.invoke(
-            &AdminSurfaceRequest::ActivateAfterUpgradeCommit {
+            &AdminSurfaceRequest::SetAdmission {
                 instance_id: instance_id.to_string(),
+                accepting,
             },
             host_api,
         )? {
-            AdminSurfaceResponse::Activated => Ok(()),
+            AdminSurfaceResponse::AdmissionSet => Ok(()),
             other => Err(format!(
                 "unexpected admin-surface activation payload: {other:?}"
             )),

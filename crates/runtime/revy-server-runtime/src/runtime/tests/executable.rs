@@ -32,7 +32,7 @@ async fn executable_precopy_refreshes_an_outpaced_journal_before_freeze() -> Res
         .map_err(|error| RuntimeError::Config(error.to_string()))?
         .dist_dir()
         .to_path_buf();
-    let server = crate::runtime::ServerSupervisor::boot(ServerConfigSource::Inline(config))
+    let server = crate::runtime::ServerSupervisor::boot(ServerConfigSource::Inline(config), None)
         .await?
         .running;
     let codec = MinecraftWireCodec;
@@ -133,7 +133,7 @@ async fn executable_stage_precopies_core_and_exposes_only_bounded_final_delta()
         .dist_dir()
         .to_path_buf();
     let child_config_source = crate::config::ServerConfigSource::Inline(config.clone());
-    let server = crate::runtime::ServerSupervisor::boot(child_config_source.clone())
+    let server = crate::runtime::ServerSupervisor::boot(child_config_source.clone(), None)
         .await?
         .running;
     let addr = listener_addr(&server);

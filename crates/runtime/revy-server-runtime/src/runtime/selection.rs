@@ -1,7 +1,8 @@
-use super::{AdminPermission, OnlineAuthKeys};
+use super::{AdminPermission, AdminSurfaceSelection, OnlineAuthKeys};
 use crate::RuntimeError;
 use crate::config::ServerConfig;
 use mc_content_canonical::canonical_content;
+use mc_plugin_contract::codec::admin_surface::AdminSurfaceInstanceDeclaration;
 use mc_plugin_contract::codec::auth::AuthMode;
 use mc_plugin_contract::codec::gameplay::GameplaySessionSnapshot;
 use mc_plugin_host::registry::LoadedPluginSet;
@@ -42,6 +43,22 @@ pub(crate) struct ResolvedAdminSurfaceSelection {
     pub(crate) instance_id: String,
     pub(crate) surface_config_path: Option<PathBuf>,
     pub(crate) profile: Arc<dyn AdminSurfaceProfileHandle>,
+    declaration: AdminSurfaceInstanceDeclaration,
+}
+
+impl ResolvedRuntimeSelection {
+    pub(crate) fn process_admin_surfaces(&self) -> Vec<AdminSurfaceSelection> {
+        self.admin_surfaces
+            .iter()
+            .map(|surface| AdminSurfaceSelection {
+                instance_id: surface.instance_id.clone(),
+                surface_config_path: surface.surface_config_path.clone(),
+                profile: Arc::clone(&surface.profile),
+                required_process_resources: surface.declaration.required_process_resources.clone(),
+                tcp_listen_address: surface.declaration.tcp_listen_address,
+            })
+            .collect()
+    }
 }
 
 pub(crate) struct BootstrapSelectionResolution {
@@ -134,7 +151,26 @@ impl SelectionResolver {
             }
         }
 
-        let bedrock_auth_profile = if config.topology.be_enabled {
+        let bedrock_auth_profile = Self::resolve_bedrock_auth(&config, &loaded_plugins)?;
+        let admin_surfaces = Self::resolve_admin_surface_selections(&config, &loaded_plugins)?;
+        let remote_admin_principals =
+            Self::materialize_remote_admin_principals(&config, &admin_surfaces)?;
+
+        Ok(ResolvedRuntimeSelection {
+            config,
+            loaded_plugins,
+            auth_profile,
+            bedrock_auth_profile,
+            admin_surfaces,
+            remote_admin_principals,
+        })
+    }
+
+    pub(crate) fn resolve_bedrock_auth(
+        config: &ServerConfig,
+        loaded_plugins: &LoadedPluginSet,
+    ) -> Result<Option<Arc<dyn AuthProfileHandle>>, RuntimeError> {
+        if config.topology.be_enabled {
             let profile = loaded_plugins
                 .resolve_auth_profile(config.profiles.bedrock_auth.as_str())
                 .ok_or_else(|| {
@@ -151,22 +187,10 @@ impl SelectionResolver {
                     )));
                 }
             }
-            Some(profile)
+            Ok(Some(profile))
         } else {
-            None
-        };
-        let admin_surfaces = Self::resolve_admin_surface_selections(&config, &loaded_plugins)?;
-        let remote_admin_principals =
-            Self::materialize_remote_admin_principals(&config, &admin_surfaces)?;
-
-        Ok(ResolvedRuntimeSelection {
-            config,
-            loaded_plugins,
-            auth_profile,
-            bedrock_auth_profile,
-            admin_surfaces,
-            remote_admin_principals,
-        })
+            Ok(None)
+        }
     }
 
     pub(crate) fn materialize_remote_admin_principals(
@@ -184,15 +208,28 @@ impl SelectionResolver {
                 )
             })
             .collect::<HashMap<_, _>>();
+        let mut resource_claims = HashSet::new();
+        let mut fixed_listen_addresses = HashSet::new();
         for surface in surfaces {
-            let declaration = surface
-                .profile
-                .declare_instance(&surface.instance_id, surface.surface_config_path.as_deref())
-                .map_err(|error| RuntimeError::Config(error.to_string()))?;
-            for principal in declaration.principals {
-                let permissions = principal.permissions;
+            if let Some(address) = surface.declaration.tcp_listen_address
+                && address.port() != 0
+                && !fixed_listen_addresses.insert(address)
+            {
+                return Err(RuntimeError::Config(format!(
+                    "admin TCP address `{address}` is claimed more than once"
+                )));
+            }
+            for name in &surface.declaration.required_process_resources {
+                if !resource_claims.insert(name) {
+                    return Err(RuntimeError::Config(format!(
+                        "admin process resource `{name}` is claimed more than once"
+                    )));
+                }
+            }
+            for principal in &surface.declaration.principals {
+                let permissions = &principal.permissions;
                 match principals.get(&principal.principal_id) {
-                    Some(existing) if existing.permissions != permissions => {
+                    Some(existing) if existing.permissions != *permissions => {
                         return Err(RuntimeError::Config(format!(
                             "admin principal `{}` permissions conflicted between host config and admin surface `{}`",
                             principal.principal_id, surface.instance_id
@@ -202,7 +239,10 @@ impl SelectionResolver {
                     None => {
                         principals.insert(
                             principal.principal_id.clone(),
-                            RemoteAdminPrincipal::new(principal.principal_id, permissions),
+                            RemoteAdminPrincipal::new(
+                                principal.principal_id.clone(),
+                                permissions.clone(),
+                            ),
                         );
                     }
                 }
@@ -228,7 +268,9 @@ impl SelectionResolver {
                             "unknown admin-surface profile `{profile_id}` for surface `{instance_id}`"
                         ))
                     })?;
+                let declaration = profile.declare_instance(instance_id, surface.config.as_deref())?;
                 Ok(ResolvedAdminSurfaceSelection {
+                    declaration,
                     instance_id: instance_id.clone(),
                     surface_config_path: surface.config.clone(),
                     profile,

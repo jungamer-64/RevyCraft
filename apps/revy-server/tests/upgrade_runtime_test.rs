@@ -1,5 +1,8 @@
 mod support;
 
+#[path = "upgrade_runtime/admin_reload_cases.rs"]
+mod admin_reload_cases;
+
 #[path = "upgrade_runtime/bedrock_oracle.rs"]
 mod bedrock_oracle;
 #[path = "upgrade_runtime/common.rs"]

@@ -12,8 +12,8 @@ use crate::runtime::selection::{BootstrapSelectionResolution, SelectionResolver}
 use crate::runtime::session_registry::SessionRegistry;
 use crate::runtime::topology_resources::TopologyResources;
 use crate::runtime::{
-    ACCEPT_QUEUE_CAPACITY, ActiveGeneration, ExecutableChildCommit, ExecutableChildRuntimePrepared,
-    GenerationId, RunningServer, RuntimeServer,
+    ACCEPT_QUEUE_CAPACITY, ActiveGeneration, AdminSurfaceReloadRequest, ExecutableChildCommit,
+    ExecutableChildRuntimePrepared, GenerationId, RunningServer, RuntimeServer,
 };
 use crate::transport::{BedrockListenerSocket, BoundTransportListener};
 use mc_plugin_host::registry::LoadedPluginSet;
@@ -27,6 +27,7 @@ pub(crate) async fn boot_server(
     config: ValidatedServerConfig,
     loaded_plugins: LoadedPluginSet,
     reload_host: Option<Arc<dyn RuntimePluginHost>>,
+    admin_reload: Option<mpsc::Sender<AdminSurfaceReloadRequest>>,
 ) -> Result<RunningServer, RuntimeError> {
     validate_reload_capable_boot(&config, reload_host.as_ref())?;
 
@@ -75,7 +76,12 @@ pub(crate) async fn boot_server(
         sessions.queued_accepts(),
     )?;
     let server = Arc::new(RuntimeServer {
-        reload: ReloadCoordinator::new(config.static_config(), config_source, reload_host),
+        reload: ReloadCoordinator::new(
+            config.static_config(),
+            config_source,
+            reload_host,
+            admin_reload,
+        ),
         topology_resources: TopologyResources::new(listener_workers, 2),
         authority,
         sessions,
@@ -97,6 +103,7 @@ pub(crate) async fn boot_server(
 
 pub(crate) async fn boot_imported_server(
     commit: ExecutableChildCommit,
+    admin_reload: Option<mpsc::Sender<AdminSurfaceReloadRequest>>,
 ) -> Result<ExecutableChildRuntimePrepared, RuntimeError> {
     let parts = commit.into_boot_parts();
     let storage_profile = SelectionResolver::resolve_storage_profile(
@@ -177,6 +184,7 @@ pub(crate) async fn boot_imported_server(
             parts.config.static_config(),
             parts.config_source,
             Some(parts.plugin_host),
+            admin_reload,
         ),
         topology_resources: TopologyResources::new(listener_workers, next_generation_id),
         authority,

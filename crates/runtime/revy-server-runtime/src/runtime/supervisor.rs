@@ -1,3 +1,4 @@
+use super::AdminSurfaceReloadRequest;
 use super::bootstrap::{boot_imported_server, boot_server};
 use super::selection::ResolvedRuntimeSelection;
 use super::status::{RuntimeStatusSnapshot, SessionStatusSnapshot};
@@ -12,7 +13,7 @@ use mc_plugin_host::runtime::AdminSurfaceProfileHandle;
 use revy_runtime_transfer::SharedTransferArena;
 use std::path::PathBuf;
 use std::sync::Arc;
-use tokio::sync::watch;
+use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 
 pub struct ServerSupervisor {
@@ -24,6 +25,8 @@ pub struct AdminSurfaceSelection {
     pub instance_id: String,
     pub surface_config_path: Option<PathBuf>,
     pub profile: Arc<dyn AdminSurfaceProfileHandle>,
+    pub required_process_resources: Vec<String>,
+    pub tcp_listen_address: Option<std::net::SocketAddr>,
 }
 
 pub(crate) struct RunningServer {
@@ -76,7 +79,10 @@ impl ServerSupervisor {
     /// # Errors
     ///
     /// Returns [`RuntimeError`] when config loading, plugin resolution, or runtime boot fails.
-    pub async fn boot(config_source: ServerConfigSource) -> Result<Self, RuntimeError> {
+    pub async fn boot(
+        config_source: ServerConfigSource,
+        admin_reload: Option<mpsc::Sender<AdminSurfaceReloadRequest>>,
+    ) -> Result<Self, RuntimeError> {
         let config = config_source.load()?;
         let bootstrap_view = config.plugin_host_bootstrap_view();
         let bootstrap_config = mc_plugin_host::config::BootstrapConfig::from(&bootstrap_view);
@@ -91,7 +97,14 @@ impl ServerSupervisor {
         let runtime_selection =
             mc_plugin_host::config::RuntimeSelectionConfig::from(&runtime_selection_view);
         let loaded_plugins = plugin_host.load_plugin_set(&runtime_selection)?;
-        let running = boot_server(config_source, config, loaded_plugins, Some(plugin_host)).await?;
+        let running = boot_server(
+            config_source,
+            config,
+            loaded_plugins,
+            Some(plugin_host),
+            admin_reload,
+        )
+        .await?;
         Ok(Self { running })
     }
 
@@ -105,8 +118,9 @@ impl ServerSupervisor {
     /// installed as one runtime epoch.
     pub async fn boot_executable_child(
         commit: ExecutableChildCommit,
+        admin_reload: Option<mpsc::Sender<AdminSurfaceReloadRequest>>,
     ) -> Result<ExecutableChildRuntimePrepared, RuntimeError> {
-        boot_imported_server(commit).await
+        boot_imported_server(commit, admin_reload).await
     }
 
     /// Builds the immutable, full core pre-copy and exact active plugin manifest required before
@@ -392,17 +406,7 @@ impl RunningServer {
 
 impl RuntimeServer {
     pub(crate) async fn current_admin_surfaces(&self) -> Vec<AdminSurfaceSelection> {
-        let active = self.authority.active();
-        active
-            .selection
-            .admin_surfaces
-            .iter()
-            .map(|selection| AdminSurfaceSelection {
-                instance_id: selection.instance_id.clone(),
-                surface_config_path: selection.surface_config_path.clone(),
-                profile: Arc::clone(&selection.profile),
-            })
-            .collect()
+        self.authority.active().selection.process_admin_surfaces()
     }
 
     pub(crate) async fn selection_state(&self) -> ResolvedRuntimeSelection {

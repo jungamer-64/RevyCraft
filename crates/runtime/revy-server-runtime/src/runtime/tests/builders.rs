@@ -87,10 +87,11 @@ async fn plain_server_builder_rejects_reload_watch_without_reload_host() -> Resu
     let LoadedPluginTestEnvironment { loaded_plugins, .. } =
         packaged_failing_storage_registries(PluginFailureAction::Skip)?;
     let source = ServerConfigSource::Inline(config.clone());
-    let error = match boot_server(source, config.validate_owned()?, loaded_plugins, None).await {
-        Ok(_) => panic!("plain server builder should reject reload watch settings"),
-        Err(error) => error,
-    };
+    let error =
+        match boot_server(source, config.validate_owned()?, loaded_plugins, None, None).await {
+            Ok(_) => panic!("plain server builder should reject reload watch settings"),
+            Err(error) => error,
+        };
     assert!(matches!(
         error,
         RuntimeError::Config(message)
@@ -121,6 +122,7 @@ async fn reloadable_server_builder_applies_reload_host_failure_policy() -> Resul
         config.validate_owned()?,
         loaded_plugins,
         Some(reload_host),
+        None,
     )
     .await?;
 

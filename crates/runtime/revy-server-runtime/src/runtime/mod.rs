@@ -45,6 +45,7 @@ pub(crate) use self::generation::{
     GenerationId, ListenerIngressCommand, QueuedAcceptGuard, QueuedAcceptTracker,
     TopologyListenerWorker, TopologyResourceState, now_ms,
 };
+pub use self::reload_coordinator::AdminSurfaceReloadRequest;
 use self::reload_coordinator::ReloadCoordinator;
 pub(crate) use self::session::*;
 use self::session_registry::SessionRegistry;

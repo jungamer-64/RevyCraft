@@ -64,7 +64,6 @@ pub struct ConsoleAdminSurfacePlugin {
 }
 
 struct ConsoleInstance {
-    principal_id: String,
     stdin_handle: NativeHandle,
     stdout_handle: NativeHandle,
     worker: Option<ConsoleWorker>,
@@ -110,10 +109,11 @@ impl RustAdminSurfacePlugin for ConsoleAdminSurfacePlugin {
             principals: Vec::new(),
             required_process_resources: vec!["stdio.stdin".to_string(), "stdio.stdout".to_string()],
             supports_upgrade_handoff: false,
+            tcp_listen_address: None,
         })
     }
 
-    fn start(
+    fn prepare(
         &self,
         instance_id: &str,
         host: SdkAdminSurfaceHost<'_>,
@@ -142,7 +142,6 @@ impl RustAdminSurfacePlugin for ConsoleAdminSurfacePlugin {
         instances.insert(
             instance_id.to_string(),
             ConsoleInstance {
-                principal_id,
                 stdin_handle: stdin_handle.into_raw(),
                 stdout_handle: stdout_handle.into_raw(),
                 worker: Some(worker),
@@ -177,65 +176,32 @@ impl RustAdminSurfacePlugin for ConsoleAdminSurfacePlugin {
         &self,
         instance_id: &str,
         host: SdkAdminSurfaceHost<'_>,
-        _surface_config_path: Option<&str>,
+        surface_config_path: Option<&str>,
         _resume_payload: &[u8],
     ) -> Result<AdminSurfaceStatusView, String> {
-        let mut instances = self
-            .instances
-            .lock()
-            .expect("console admin surface mutex should not be poisoned");
-        if let Some(instance) = instances.get_mut(instance_id) {
-            if let Some(worker) = &instance.worker {
-                worker.set_mode(ConsoleWorkerMode::Running)?;
-            } else {
-                instance.worker = Some(start_worker(
-                    instance_id.to_string(),
-                    instance.principal_id.clone(),
-                    instance.stdin_handle,
-                    instance.stdout_handle,
-                    host.acquire_lease()?,
-                )?);
-            }
-            return Ok(console_status());
-        }
-
-        let stdin_handle = take_native_resource(&host, "stdio.stdin")?;
-        let stdout_handle = take_native_resource(&host, "stdio.stdout")?;
-        let principal_id = console_principal_id(instance_id);
-        instances.insert(
-            instance_id.to_string(),
-            ConsoleInstance {
-                principal_id: principal_id.clone(),
-                stdin_handle,
-                stdout_handle,
-                worker: None,
-            },
-        );
-        Ok(console_status())
+        self.prepare(instance_id, host, surface_config_path)
     }
 
-    fn activate_after_upgrade_commit(
+    fn set_admission(
         &self,
         instance_id: &str,
-        host: SdkAdminSurfaceHost<'_>,
+        _host: SdkAdminSurfaceHost<'_>,
+        accepting: bool,
     ) -> Result<(), String> {
-        let mut instances = self
+        let instances = self
             .instances
             .lock()
             .expect("console admin surface mutex should not be poisoned");
         let instance = instances
-            .get_mut(instance_id)
-            .ok_or_else(|| format!("console instance `{instance_id}` is not active"))?;
-        if let Some(worker) = &instance.worker {
-            worker.set_mode(ConsoleWorkerMode::Running)?;
+            .get(instance_id)
+            .ok_or_else(|| format!("console instance `{instance_id}` is not prepared"))?;
+        let mode = if accepting {
+            ConsoleWorkerMode::Running
         } else {
-            instance.worker = Some(start_worker(
-                instance_id.to_string(),
-                instance.principal_id.clone(),
-                instance.stdin_handle,
-                instance.stdout_handle,
-                host.acquire_lease()?,
-            )?);
+            ConsoleWorkerMode::Paused
+        };
+        if let Some(worker) = &instance.worker {
+            worker.set_mode(mode)?;
         }
         Ok(())
     }
@@ -245,24 +211,7 @@ impl RustAdminSurfacePlugin for ConsoleAdminSurfacePlugin {
         instance_id: &str,
         host: SdkAdminSurfaceHost<'_>,
     ) -> Result<AdminSurfaceStatusView, String> {
-        let mut instances = self
-            .instances
-            .lock()
-            .expect("console admin surface mutex should not be poisoned");
-        let Some(instance) = instances.get_mut(instance_id) else {
-            return Ok(console_status());
-        };
-        if let Some(worker) = &instance.worker {
-            worker.set_mode(ConsoleWorkerMode::Running)?;
-        } else {
-            instance.worker = Some(start_worker(
-                instance_id.to_string(),
-                instance.principal_id.clone(),
-                instance.stdin_handle,
-                instance.stdout_handle,
-                host.acquire_lease()?,
-            )?);
-        }
+        self.set_admission(instance_id, host, true)?;
         Ok(console_status())
     }
 
@@ -302,7 +251,7 @@ fn start_worker(
     stdout_handle: NativeHandle,
     host: AdminSurfaceHostLease,
 ) -> Result<ConsoleWorker, String> {
-    let control = Arc::new(Mutex::new(ConsoleWorkerMode::Running));
+    let control = Arc::new(Mutex::new(ConsoleWorkerMode::Paused));
     let control_for_thread = Arc::clone(&control);
     let stdin_dup = OwnedNativeHandle::new(dup_native_handle(stdin_handle)?);
     let stdout_dup = OwnedNativeHandle::new(dup_native_handle(stdout_handle)?);

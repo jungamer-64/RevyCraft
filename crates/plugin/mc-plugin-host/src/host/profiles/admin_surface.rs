@@ -2,53 +2,39 @@ use super::{
     AdminSurfaceCapabilitySet, AdminSurfaceGeneration, AdminSurfaceHostApiV9,
     AdminSurfaceInstanceDeclaration, AdminSurfacePauseView, AdminSurfaceProfileId,
     AdminSurfaceStatusView, Arc, Path, PluginFailureAction, PluginFailureDispatch,
-    PluginGenerationId, PluginKind, ReloadableGenerationSlot, RuntimeError,
+    PluginGenerationId, PluginKind, RuntimeError,
 };
 
-pub(crate) struct HotSwappableAdminSurfaceProfile {
-    plugin_id: String,
-    profile_id: AdminSurfaceProfileId,
-    generation: ReloadableGenerationSlot<AdminSurfaceGeneration>,
+pub(crate) struct LoadedAdminSurfaceProfile {
+    generation: Arc<AdminSurfaceGeneration>,
     failures: Arc<PluginFailureDispatch>,
 }
 
-impl HotSwappableAdminSurfaceProfile {
+impl LoadedAdminSurfaceProfile {
     pub(crate) const fn new(
-        plugin_id: String,
-        profile_id: AdminSurfaceProfileId,
         generation: Arc<AdminSurfaceGeneration>,
         failures: Arc<PluginFailureDispatch>,
     ) -> Self {
         Self {
-            plugin_id,
-            profile_id,
-            generation: ReloadableGenerationSlot::new(
-                generation,
-                "admin-surface generation lock should not be poisoned",
-                "admin-surface reload gate should not be poisoned",
-            ),
+            generation,
             failures,
         }
     }
 
     pub(crate) fn current_generation(&self) -> Arc<AdminSurfaceGeneration> {
-        self.generation.current()
-    }
-
-    pub(crate) fn swap_generation(&self, generation: Arc<AdminSurfaceGeneration>) {
-        self.generation.swap(generation);
+        Arc::clone(&self.generation)
     }
 
     fn profile_id(&self) -> &AdminSurfaceProfileId {
-        &self.profile_id
+        &self.generation.profile_id
     }
 
     fn capability_set(&self) -> AdminSurfaceCapabilitySet {
-        self.generation.capability_set()
+        self.generation.capabilities.clone()
     }
 
     fn plugin_generation_id(&self) -> Option<PluginGenerationId> {
-        Some(self.generation.generation_id())
+        Some(self.generation.generation_id)
     }
 
     fn handle_error<T>(&self, result: Result<T, String>) -> Result<T, RuntimeError> {
@@ -57,7 +43,7 @@ impl HotSwappableAdminSurfaceProfile {
             Err(message) => {
                 match self.failures.handle_runtime_failure(
                     PluginKind::AdminSurface,
-                    &self.plugin_id,
+                    &self.generation.plugin_id,
                     &message,
                 ) {
                     PluginFailureAction::Skip | PluginFailureAction::Quarantine => {
@@ -74,20 +60,20 @@ impl HotSwappableAdminSurfaceProfile {
         instance_id: &str,
         surface_config_path: Option<&Path>,
     ) -> Result<AdminSurfaceInstanceDeclaration, RuntimeError> {
-        self.generation.with_reload_read(|generation| {
-            self.handle_error(generation.declare_instance(instance_id, surface_config_path))
-        })
+        self.generation
+            .declare_instance(instance_id, surface_config_path)
+            .map_err(RuntimeError::Config)
     }
 
-    fn start(
+    fn prepare(
         &self,
         instance_id: &str,
         surface_config_path: Option<&Path>,
         host_api: AdminSurfaceHostApiV9,
     ) -> Result<AdminSurfaceStatusView, RuntimeError> {
-        self.generation.with_reload_read(|generation| {
-            self.handle_error(generation.start(instance_id, surface_config_path, host_api))
-        })
+        self.generation
+            .prepare(instance_id, surface_config_path, host_api)
+            .map_err(RuntimeError::Config)
     }
 
     fn pause_for_upgrade(
@@ -95,9 +81,7 @@ impl HotSwappableAdminSurfaceProfile {
         instance_id: &str,
         host_api: AdminSurfaceHostApiV9,
     ) -> Result<AdminSurfacePauseView, RuntimeError> {
-        self.generation.with_reload_read(|generation| {
-            self.handle_error(generation.pause_for_upgrade(instance_id, host_api))
-        })
+        self.handle_error(self.generation.pause_for_upgrade(instance_id, host_api))
     }
 
     fn resume_from_upgrade(
@@ -107,24 +91,23 @@ impl HotSwappableAdminSurfaceProfile {
         resume_payload: &[u8],
         host_api: AdminSurfaceHostApiV9,
     ) -> Result<AdminSurfaceStatusView, RuntimeError> {
-        self.generation.with_reload_read(|generation| {
-            self.handle_error(generation.resume_from_upgrade(
-                instance_id,
-                surface_config_path,
-                resume_payload,
-                host_api,
-            ))
-        })
+        self.handle_error(self.generation.resume_from_upgrade(
+            instance_id,
+            surface_config_path,
+            resume_payload,
+            host_api,
+        ))
     }
 
-    fn activate_after_upgrade_commit(
+    fn set_admission(
         &self,
         instance_id: &str,
         host_api: AdminSurfaceHostApiV9,
+        accepting: bool,
     ) -> Result<(), RuntimeError> {
-        self.generation.with_reload_read(|generation| {
-            self.handle_error(generation.activate_after_upgrade_commit(instance_id, host_api))
-        })
+        self.generation
+            .set_admission(instance_id, host_api, accepting)
+            .map_err(RuntimeError::Config)
     }
 
     fn resume_after_upgrade_rollback(
@@ -132,9 +115,10 @@ impl HotSwappableAdminSurfaceProfile {
         instance_id: &str,
         host_api: AdminSurfaceHostApiV9,
     ) -> Result<AdminSurfaceStatusView, RuntimeError> {
-        self.generation.with_reload_read(|generation| {
-            self.handle_error(generation.resume_after_upgrade_rollback(instance_id, host_api))
-        })
+        self.handle_error(
+            self.generation
+                .resume_after_upgrade_rollback(instance_id, host_api),
+        )
     }
 
     fn shutdown(
@@ -142,13 +126,13 @@ impl HotSwappableAdminSurfaceProfile {
         instance_id: &str,
         host_api: AdminSurfaceHostApiV9,
     ) -> Result<(), RuntimeError> {
-        self.generation.with_reload_read(|generation| {
-            self.handle_error(generation.shutdown(instance_id, host_api))
-        })
+        self.generation
+            .shutdown(instance_id, host_api)
+            .map_err(RuntimeError::Config)
     }
 }
 
-impl crate::runtime::AdminSurfaceProfileHandle for HotSwappableAdminSurfaceProfile {
+impl crate::runtime::AdminSurfaceProfileHandle for LoadedAdminSurfaceProfile {
     fn profile_id(&self) -> &AdminSurfaceProfileId {
         Self::profile_id(self)
     }
@@ -169,13 +153,13 @@ impl crate::runtime::AdminSurfaceProfileHandle for HotSwappableAdminSurfaceProfi
         Self::declare_instance(self, instance_id, surface_config_path)
     }
 
-    fn start(
+    fn prepare(
         &self,
         instance_id: &str,
         surface_config_path: Option<&Path>,
         host_api: AdminSurfaceHostApiV9,
     ) -> Result<AdminSurfaceStatusView, crate::PluginHostError> {
-        Self::start(self, instance_id, surface_config_path, host_api)
+        Self::prepare(self, instance_id, surface_config_path, host_api)
     }
 
     fn pause_for_upgrade(
@@ -202,12 +186,13 @@ impl crate::runtime::AdminSurfaceProfileHandle for HotSwappableAdminSurfaceProfi
         )
     }
 
-    fn activate_after_upgrade_commit(
+    fn set_admission(
         &self,
         instance_id: &str,
         host_api: AdminSurfaceHostApiV9,
+        accepting: bool,
     ) -> Result<(), crate::PluginHostError> {
-        Self::activate_after_upgrade_commit(self, instance_id, host_api)
+        Self::set_admission(self, instance_id, host_api, accepting)
     }
 
     fn resume_after_upgrade_rollback(

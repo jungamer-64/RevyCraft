@@ -37,6 +37,8 @@ normal reload は次の一方向 transition です。
 
 old generation の drain は registry projection だけで切断を決定しません。期限切れ候補へ通知し、actor が data-plane admission と epoch activation を完了した後に現在の binding の期限を再確認します。猶予0でも新epochへ移った接続を古い通知で切断せず、移行対象でない旧世代の接続には期限を適用します。
 
+管理 surface の変更も同じ cutover で準備します。process supervisor は宣言された TCP listener を bind し、同一アドレスの置換では既存 socket を複製します。candidate の受付は epoch 公開まで閉じ、bind または準備に失敗した場合は既存 surface で受け付けを続けます。公開後の旧 surface は受付を止め、処理中の応答を完了してから worker を終了します。
+
 ## freeze に入れてよい処理
 
 freeze 中に行うのは次だけです。

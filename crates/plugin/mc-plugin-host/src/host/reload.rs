@@ -109,7 +109,11 @@ trait ProfileArtifactKindOps {
         update: &PreparedProfileArtifactUpdate<Self::ProfileId, Self::Generation>,
     ) -> String;
 
-    fn apply_generation(managed: &mut Self::Managed, generation: Arc<Self::Generation>);
+    fn apply_generation(
+        _host: &PluginHost,
+        managed: &mut Self::Managed,
+        generation: Arc<Self::Generation>,
+    );
 }
 
 struct GameplayArtifactOps;
@@ -195,7 +199,11 @@ impl ProfileArtifactKindOps for GameplayArtifactOps {
         "gameplay session migration failed".to_string()
     }
 
-    fn apply_generation(managed: &mut Self::Managed, generation: Arc<Self::Generation>) {
+    fn apply_generation(
+        _host: &PluginHost,
+        managed: &mut Self::Managed,
+        generation: Arc<Self::Generation>,
+    ) {
         managed.profile.swap_generation(generation);
     }
 }
@@ -281,7 +289,11 @@ impl ProfileArtifactKindOps for StorageArtifactOps {
         "storage runtime state import failed".to_string()
     }
 
-    fn apply_generation(managed: &mut Self::Managed, generation: Arc<Self::Generation>) {
+    fn apply_generation(
+        _host: &PluginHost,
+        managed: &mut Self::Managed,
+        generation: Arc<Self::Generation>,
+    ) {
         let profile = Arc::clone(&managed.profile);
         let generation = Arc::clone(&generation);
         profile.with_reload_write(|_| {
@@ -367,7 +379,11 @@ impl ProfileArtifactKindOps for AuthArtifactOps {
         format!("{} reload validation failed", Self::PROFILE_LABEL)
     }
 
-    fn apply_generation(managed: &mut Self::Managed, generation: Arc<Self::Generation>) {
+    fn apply_generation(
+        _host: &PluginHost,
+        managed: &mut Self::Managed,
+        generation: Arc<Self::Generation>,
+    ) {
         managed.profile.swap_generation(generation);
     }
 }
@@ -449,8 +465,12 @@ impl ProfileArtifactKindOps for AdminSurfaceArtifactOps {
         format!("{} reload validation failed", Self::PROFILE_LABEL)
     }
 
-    fn apply_generation(managed: &mut Self::Managed, generation: Arc<Self::Generation>) {
-        managed.profile.swap_generation(generation);
+    fn apply_generation(
+        host: &PluginHost,
+        managed: &mut Self::Managed,
+        generation: Arc<Self::Generation>,
+    ) {
+        managed.profile = host.admin_surface_artifact_profile(generation);
     }
 }
 
@@ -785,7 +805,7 @@ impl PluginHost {
             .expect("plugin host mutex should not be poisoned");
         for update in updates {
             if let Some(managed) = registry.get_mut(&update.profile_id) {
-                Ops::apply_generation(managed, update.generation);
+                Ops::apply_generation(self, managed, update.generation);
                 Ops::set_loaded_at(managed, update.loaded_at);
                 Ops::set_active_loaded_at(managed, update.loaded_at);
                 self.failures.clear_plugin_state(&update.plugin_id);
@@ -1090,7 +1110,7 @@ impl PluginHost {
         staged: StagedRuntimeSelection,
         runtime: &RuntimeReloadContext,
     ) -> Result<PreparedRuntimeSelection, RuntimeError> {
-        let (loaded_plugins, mut reloaded_plugin_ids, protocol_topology, staged_state) =
+        let (mut loaded_plugins, mut reloaded_plugin_ids, protocol_topology, staged_state) =
             staged.into_parts();
         let RuntimeSelectionStage::Prepared(staged_state) = staged_state;
         match staged_state {
@@ -1123,6 +1143,12 @@ impl PluginHost {
                     artifacts.admin_surface_updates,
                     runtime,
                 )?;
+                for update in &artifacts.admin_surface_updates {
+                    loaded_plugins.register_admin_surface_profile(
+                        update.profile_id.clone(),
+                        self.admin_surface_artifact_profile(Arc::clone(&update.generation)),
+                    );
+                }
                 reloaded_plugin_ids = artifacts
                     .protocol_updates
                     .iter()
@@ -1151,6 +1177,16 @@ impl PluginHost {
                 ))
             }
         }
+    }
+
+    fn admin_surface_artifact_profile(
+        &self,
+        generation: Arc<AdminSurfaceGeneration>,
+    ) -> Arc<super::LoadedAdminSurfaceProfile> {
+        Arc::new(super::LoadedAdminSurfaceProfile::new(
+            generation,
+            Arc::clone(&self.failures),
+        ))
     }
 
     pub(crate) fn commit_runtime_selection(&self, prepared: PreparedRuntimeSelection) {
@@ -1245,7 +1281,6 @@ impl PluginHost {
                 self.commit_profile_artifact_updates::<AdminSurfaceArtifactOps>(
                     artifacts.admin_surface_updates,
                 );
-                {}
             }
         }
     }

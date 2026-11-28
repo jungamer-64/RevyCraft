@@ -88,8 +88,8 @@ pub(crate) use self::generation::{
 };
 pub(crate) use self::loader::PluginLoader;
 pub(crate) use self::profiles::{
-    HotSwappableAdminSurfaceProfile, HotSwappableAuthProfile, HotSwappableGameplayProfile,
-    HotSwappableProtocolAdapter, HotSwappableStorageProfile, ManagedAdminSurfacePlugin,
+    HotSwappableAuthProfile, HotSwappableGameplayProfile, HotSwappableProtocolAdapter,
+    HotSwappableStorageProfile, LoadedAdminSurfaceProfile, ManagedAdminSurfacePlugin,
     ManagedAuthPlugin, ManagedGameplayPlugin, ManagedProtocolPlugin, ManagedStoragePlugin,
 };
 pub(crate) use self::reload::PreparedRuntimeSelectionState;

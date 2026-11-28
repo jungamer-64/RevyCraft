@@ -23,7 +23,7 @@ use super::{
 };
 use mc_proto_common::Edition;
 
-pub(crate) use self::admin_surface::HotSwappableAdminSurfaceProfile;
+pub(crate) use self::admin_surface::LoadedAdminSurfaceProfile;
 pub(crate) use self::auth::HotSwappableAuthProfile;
 pub(crate) use self::gameplay::HotSwappableGameplayProfile;
 pub(crate) use self::managed::{

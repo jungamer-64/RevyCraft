@@ -1,10 +1,9 @@
 use super::{
     AdminSurfaceProfileId, Arc, AuthProfileId, GameplayProfileId, HashMap, HashSet,
-    HotSwappableAdminSurfaceProfile, HotSwappableAuthProfile, HotSwappableGameplayProfile,
-    HotSwappableStorageProfile, ManagedAdminSurfacePlugin, ManagedAuthPlugin,
-    ManagedGameplayPlugin, ManagedStoragePlugin, PluginFailureStage, PluginHost, PluginKind,
-    PluginPackage, RuntimeError, RuntimeSelectionConfig, StorageProfileId, ensure_known_profiles,
-    ensure_profile_known,
+    HotSwappableAuthProfile, HotSwappableGameplayProfile, HotSwappableStorageProfile,
+    LoadedAdminSurfaceProfile, ManagedAdminSurfacePlugin, ManagedAuthPlugin, ManagedGameplayPlugin,
+    ManagedStoragePlugin, PluginFailureStage, PluginHost, PluginKind, PluginPackage, RuntimeError,
+    RuntimeSelectionConfig, StorageProfileId, ensure_known_profiles, ensure_profile_known,
 };
 use crate::registry::LoadedPluginSet;
 
@@ -381,9 +380,7 @@ impl PluginHost {
             ManagedAdminSurfacePlugin {
                 package: package.clone(),
                 profile_id: profile_id.clone(),
-                profile: Arc::new(HotSwappableAdminSurfaceProfile::new(
-                    package.plugin_id.clone(),
-                    profile_id,
+                profile: Arc::new(LoadedAdminSurfaceProfile::new(
                     generation,
                     Arc::clone(&self.failures),
                 )),

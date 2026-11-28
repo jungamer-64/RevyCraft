@@ -61,6 +61,12 @@ pub enum RuntimeError {
         requested: usize,
         limit: usize,
     },
+    #[error("epoch {epoch_revision} was committed but admin surface activation failed: {source}")]
+    AdminSurfaceActivation {
+        epoch_revision: u64,
+        #[source]
+        source: Box<RuntimeError>,
+    },
     #[error("task join error: {0}")]
     Join(#[from] tokio::task::JoinError),
 }

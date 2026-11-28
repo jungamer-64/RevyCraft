@@ -196,7 +196,7 @@ pub trait AdminSurfaceProfileHandle: Send + Sync {
         surface_config_path: Option<&Path>,
     ) -> Result<AdminSurfaceInstanceDeclaration, PluginHostError>;
 
-    fn start(
+    fn prepare(
         &self,
         instance_id: &str,
         surface_config_path: Option<&Path>,
@@ -217,10 +217,11 @@ pub trait AdminSurfaceProfileHandle: Send + Sync {
         host_api: AdminSurfaceHostApiV9,
     ) -> Result<AdminSurfaceStatusView, PluginHostError>;
 
-    fn activate_after_upgrade_commit(
+    fn set_admission(
         &self,
         instance_id: &str,
         host_api: AdminSurfaceHostApiV9,
+        accepting: bool,
     ) -> Result<(), PluginHostError>;
 
     fn resume_after_upgrade_rollback(

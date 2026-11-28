@@ -213,7 +213,7 @@ async fn supervisor_boot_keeps_listener_and_admin_surface_snapshot_after_toml_ch
     write_server_toml(&config_path, &initial)?;
 
     let server =
-        crate::runtime::ServerSupervisor::boot(ServerConfigSource::Toml(config_path.clone()))
+        crate::runtime::ServerSupervisor::boot(ServerConfigSource::Toml(config_path.clone()), None)
             .await?;
     let expected_remote_surface = server
         .current_admin_surfaces()

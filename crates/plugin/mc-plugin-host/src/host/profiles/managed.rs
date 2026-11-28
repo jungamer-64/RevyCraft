@@ -1,7 +1,7 @@
 use super::{
-    AdminSurfaceProfileId, Arc, AuthProfileId, GameplayProfileId, HotSwappableAdminSurfaceProfile,
-    HotSwappableAuthProfile, HotSwappableGameplayProfile, HotSwappableProtocolAdapter,
-    HotSwappableStorageProfile, PluginPackage, StorageProfileId, SystemTime,
+    AdminSurfaceProfileId, Arc, AuthProfileId, GameplayProfileId, HotSwappableAuthProfile,
+    HotSwappableGameplayProfile, HotSwappableProtocolAdapter, HotSwappableStorageProfile,
+    LoadedAdminSurfaceProfile, PluginPackage, StorageProfileId, SystemTime,
 };
 
 #[derive(Clone)]
@@ -43,7 +43,7 @@ pub(crate) struct ManagedAuthPlugin {
 pub(crate) struct ManagedAdminSurfacePlugin {
     pub(crate) package: PluginPackage,
     pub(crate) profile_id: AdminSurfaceProfileId,
-    pub(crate) profile: Arc<HotSwappableAdminSurfaceProfile>,
+    pub(crate) profile: Arc<LoadedAdminSurfaceProfile>,
     pub(crate) loaded_at: SystemTime,
     pub(crate) active_loaded_at: SystemTime,
 }

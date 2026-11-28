@@ -139,6 +139,7 @@ fn transient_ephemeral_pair_collision(error: &RuntimeError) -> bool {
         | RuntimeError::CutoverOutpaced { .. }
         | RuntimeError::CutoverDirectoryChanged { .. }
         | RuntimeError::CutoverAbortFailed { .. }
+        | RuntimeError::AdminSurfaceActivation { .. }
         | RuntimeError::BudgetExceeded { .. }
         | RuntimeError::Join(_) => false,
     }

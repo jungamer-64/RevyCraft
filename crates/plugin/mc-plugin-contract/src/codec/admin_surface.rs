@@ -6,16 +6,19 @@ use crate::plugin::{CURRENT_PLUGIN_ABI, PluginKind};
 use revy_voxel_semantic::{AdminSurfaceCapability, AdminSurfaceProfileId, CapabilityAnnouncement};
 use serde::{Deserialize, Serialize};
 
+/// Resource name for a declared admin TCP listener.
+pub const TCP_LISTENER_RESOURCE: &str = "listener";
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub enum AdminSurfaceOpCode {
     Describe = 1,
     CapabilitySet = 2,
     DeclareInstance = 3,
-    Start = 4,
+    Prepare = 4,
     PauseForUpgrade = 5,
     ResumeFromUpgrade = 6,
-    ActivateAfterUpgradeCommit = 7,
+    SetAdmission = 7,
     ResumeAfterUpgradeRollback = 8,
     Shutdown = 9,
 }
@@ -28,10 +31,10 @@ impl TryFrom<u8> for AdminSurfaceOpCode {
             1 => Ok(Self::Describe),
             2 => Ok(Self::CapabilitySet),
             3 => Ok(Self::DeclareInstance),
-            4 => Ok(Self::Start),
+            4 => Ok(Self::Prepare),
             5 => Ok(Self::PauseForUpgrade),
             6 => Ok(Self::ResumeFromUpgrade),
-            7 => Ok(Self::ActivateAfterUpgradeCommit),
+            7 => Ok(Self::SetAdmission),
             8 => Ok(Self::ResumeAfterUpgradeRollback),
             9 => Ok(Self::Shutdown),
             _ => Err(ProtocolCodecError::InvalidValue(
@@ -82,6 +85,7 @@ pub struct AdminSurfaceInstanceDeclaration {
     pub principals: Vec<AdminSurfacePrincipalDeclaration>,
     pub required_process_resources: Vec<String>,
     pub supports_upgrade_handoff: bool,
+    pub tcp_listen_address: Option<std::net::SocketAddr>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -92,7 +96,7 @@ pub enum AdminSurfaceRequest {
         instance_id: String,
         surface_config_path: Option<String>,
     },
-    Start {
+    Prepare {
         instance_id: String,
         surface_config_path: Option<String>,
     },
@@ -104,8 +108,9 @@ pub enum AdminSurfaceRequest {
         surface_config_path: Option<String>,
         resume_payload: Vec<u8>,
     },
-    ActivateAfterUpgradeCommit {
+    SetAdmission {
         instance_id: String,
+        accepting: bool,
     },
     ResumeAfterUpgradeRollback {
         instance_id: String,
@@ -122,12 +127,10 @@ impl AdminSurfaceRequest {
             Self::Describe => AdminSurfaceOpCode::Describe,
             Self::CapabilitySet => AdminSurfaceOpCode::CapabilitySet,
             Self::DeclareInstance { .. } => AdminSurfaceOpCode::DeclareInstance,
-            Self::Start { .. } => AdminSurfaceOpCode::Start,
+            Self::Prepare { .. } => AdminSurfaceOpCode::Prepare,
             Self::PauseForUpgrade { .. } => AdminSurfaceOpCode::PauseForUpgrade,
             Self::ResumeFromUpgrade { .. } => AdminSurfaceOpCode::ResumeFromUpgrade,
-            Self::ActivateAfterUpgradeCommit { .. } => {
-                AdminSurfaceOpCode::ActivateAfterUpgradeCommit
-            }
+            Self::SetAdmission { .. } => AdminSurfaceOpCode::SetAdmission,
             Self::ResumeAfterUpgradeRollback { .. } => {
                 AdminSurfaceOpCode::ResumeAfterUpgradeRollback
             }
@@ -141,10 +144,10 @@ pub enum AdminSurfaceResponse {
     Descriptor(AdminSurfaceDescriptor),
     CapabilitySet(CapabilityAnnouncement<AdminSurfaceCapability>),
     Declared(AdminSurfaceInstanceDeclaration),
-    Started(AdminSurfaceStatusView),
+    Prepared(AdminSurfaceStatusView),
     Paused(AdminSurfacePauseView),
     Resumed(AdminSurfaceStatusView),
-    Activated,
+    AdmissionSet,
     ResumedAfterRollback(AdminSurfaceStatusView),
     ShutdownComplete,
 }

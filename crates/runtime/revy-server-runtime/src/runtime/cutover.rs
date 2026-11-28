@@ -1,4 +1,5 @@
 use super::authority::{FrozenDataPlane, RuntimeEpoch};
+use super::reload_coordinator::PreparedAdminSurfaceReload;
 use super::selection::SelectionResolver;
 use super::session_registry::PreparedSessionDirectory;
 use super::topology_resources::{
@@ -30,6 +31,7 @@ struct StagedCutover {
     candidate_core: Arc<super::CoreStore>,
     candidate_core_plan: CoreCandidatePlan,
     prepared_plugins: Option<PreparedRuntimeSelection>,
+    prepared_admin_surfaces: Option<PreparedAdminSurfaceReload>,
     prepared_topology: PreparedTopologyReload,
     reloaded_plugin_ids: Vec<String>,
     stage_duration: Duration,
@@ -41,6 +43,7 @@ struct PreparingCutover {
     candidate: Arc<RuntimeEpoch>,
     candidate_core_plan: CoreCandidatePlan,
     prepared_plugins: Option<PreparedRuntimeSelection>,
+    prepared_admin_surfaces: Option<PreparedAdminSurfaceReload>,
     prepared_topology: PrecommittedTopologyReload,
     prepared_sessions: PreparedSessionDirectory,
     reloaded_plugin_ids: Vec<String>,
@@ -235,15 +238,23 @@ impl RuntimeServer {
             }
             RuntimeReloadMode::Topology | RuntimeReloadMode::Core => None,
         };
-        let loaded_plugins = prepared_plugins.as_ref().map_or_else(
-            || active.selection.loaded_plugins.clone(),
-            |prepared| prepared.loaded_plugins().clone(),
-        );
-        let candidate_selection = SelectionResolver::resolve(
-            candidate_config.clone(),
-            loaded_plugins,
-            &context.gameplay_sessions,
-        )?;
+        let candidate_selection = if let Some(prepared) = prepared_plugins.as_ref() {
+            SelectionResolver::resolve(
+                candidate_config.clone(),
+                prepared.loaded_plugins().clone(),
+                &context.gameplay_sessions,
+            )?
+        } else {
+            let mut selection = active.selection.clone();
+            if candidate_config.topology.be_enabled != selection.config.topology.be_enabled {
+                selection.bedrock_auth_profile = SelectionResolver::resolve_bedrock_auth(
+                    &candidate_config,
+                    &selection.loaded_plugins,
+                )?;
+            }
+            selection.config = candidate_config.clone();
+            selection
+        };
         let prepared_topology = if mode == RuntimeReloadMode::Core {
             let mut candidate_generation = (*active.topology).clone();
             candidate_generation.config = candidate_config.clone();
@@ -278,6 +289,14 @@ impl RuntimeServer {
             &candidate_config,
             &candidate_selection.loaded_plugins,
         )?;
+        let prepared_admin_surfaces =
+            if matches!(mode, RuntimeReloadMode::Full | RuntimeReloadMode::Artifacts) {
+                self.reload
+                    .prepare_admin_surfaces(|| candidate_selection.process_admin_surfaces())
+                    .await?
+            } else {
+                None
+            };
         let core_config = matches!(mode, RuntimeReloadMode::Core | RuntimeReloadMode::Full)
             .then(|| SelectionResolver::core_config(&candidate_config));
         let (candidate_core_plan, candidate_core) = active
@@ -295,6 +314,7 @@ impl RuntimeServer {
             candidate_core,
             candidate_core_plan,
             prepared_plugins,
+            prepared_admin_surfaces,
             prepared_topology,
             reloaded_plugin_ids,
             stage_duration: started_at.elapsed(),
@@ -368,6 +388,7 @@ impl StagedCutover {
             candidate,
             candidate_core_plan: self.candidate_core_plan,
             prepared_plugins: self.prepared_plugins,
+            prepared_admin_surfaces: self.prepared_admin_surfaces,
             prepared_topology,
             prepared_sessions,
             reloaded_plugin_ids: self.reloaded_plugin_ids,
@@ -508,6 +529,10 @@ impl PreparedCutover {
         }
         self.data_plane
             .publish(Arc::clone(&self.prepared.candidate));
+        let admin_activation = self
+            .prepared
+            .prepared_admin_surfaces
+            .map(|surfaces| surfaces.publish(self.prepared.candidate.revision()));
         let freeze_before_resume = self.data_plane.elapsed();
         let ingress_result = self.ingress.resume().await;
         let resumed = self.data_plane.resume();
@@ -540,6 +565,9 @@ impl PreparedCutover {
             );
         }
         server.authority.record_cutover(report);
+        if let Some(activation) = admin_activation {
+            activation.finish().await?;
+        }
         ingress_result?;
         Ok(match self.prepared.change.mode {
             RuntimeReloadMode::Artifacts => RuntimeReloadResult::Artifacts(ArtifactsReloadResult {

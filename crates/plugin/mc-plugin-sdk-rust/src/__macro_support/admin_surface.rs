@@ -27,12 +27,12 @@ pub fn handle_admin_surface_request_with_host_api<P: RustAdminSurfacePlugin>(
         } => plugin
             .declare_instance(&instance_id, surface_config_path.as_deref())
             .map(AdminSurfaceResponse::Declared),
-        AdminSurfaceRequest::Start {
+        AdminSurfaceRequest::Prepare {
             instance_id,
             surface_config_path,
         } => plugin
-            .start(&instance_id, host, surface_config_path.as_deref())
-            .map(AdminSurfaceResponse::Started),
+            .prepare(&instance_id, host, surface_config_path.as_deref())
+            .map(AdminSurfaceResponse::Prepared),
         AdminSurfaceRequest::PauseForUpgrade { instance_id } => plugin
             .pause_for_upgrade(&instance_id, host)
             .map(AdminSurfaceResponse::Paused),
@@ -48,9 +48,12 @@ pub fn handle_admin_surface_request_with_host_api<P: RustAdminSurfacePlugin>(
                 &resume_payload,
             )
             .map(AdminSurfaceResponse::Resumed),
-        AdminSurfaceRequest::ActivateAfterUpgradeCommit { instance_id } => plugin
-            .activate_after_upgrade_commit(&instance_id, host)
-            .map(|()| AdminSurfaceResponse::Activated),
+        AdminSurfaceRequest::SetAdmission {
+            instance_id,
+            accepting,
+        } => plugin
+            .set_admission(&instance_id, host, accepting)
+            .map(|()| AdminSurfaceResponse::AdmissionSet),
         AdminSurfaceRequest::ResumeAfterUpgradeRollback { instance_id } => plugin
             .resume_after_upgrade_rollback(&instance_id, host)
             .map(AdminSurfaceResponse::ResumedAfterRollback),

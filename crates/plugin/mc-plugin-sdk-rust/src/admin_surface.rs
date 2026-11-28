@@ -255,7 +255,12 @@ pub trait RustAdminSurfacePlugin: Send + Sync + 'static {
         surface_config_path: Option<&str>,
     ) -> Result<AdminSurfaceInstanceDeclaration, String>;
 
-    fn start(
+    /// Acquires the declared resources and constructs an instance with admission closed.
+    ///
+    /// The host supplies a declared TCP listener as
+    /// [`mc_plugin_contract::codec::admin_surface::TCP_LISTENER_RESOURCE`]. An error must leave
+    /// no workers or owned resources for the candidate instance.
+    fn prepare(
         &self,
         instance_id: &str,
         host: SdkAdminSurfaceHost<'_>,
@@ -276,13 +281,13 @@ pub trait RustAdminSurfacePlugin: Send + Sync + 'static {
         resume_payload: &[u8],
     ) -> Result<AdminSurfaceStatusView, String>;
 
-    fn activate_after_upgrade_commit(
+    /// Changes admission on an existing instance without allocating resources or joining workers.
+    fn set_admission(
         &self,
-        _instance_id: &str,
-        _host: SdkAdminSurfaceHost<'_>,
-    ) -> Result<(), String> {
-        Ok(())
-    }
+        instance_id: &str,
+        host: SdkAdminSurfaceHost<'_>,
+        accepting: bool,
+    ) -> Result<(), String>;
 
     fn resume_after_upgrade_rollback(
         &self,

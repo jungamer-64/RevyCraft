@@ -1,8 +1,7 @@
 use crate::process_surfaces::{
-    PausedAdminSurfaceInstance, PausedAdminSurfaceResource, PausedProcessSurfaces,
+    HandoffResource, PausedAdminSurfaceInstance, PausedAdminSurfaceResource, PausedProcessSurfaces,
     ProcessSurfaceCommand,
 };
-use mc_plugin_contract::codec::admin_surface::AdminSurfaceResource;
 use mc_proto_common::TransportKind;
 use rand::random;
 use revy_runtime_transfer::runtime_transfer_envelope_v1::Payload;
@@ -17,7 +16,7 @@ use revy_runtime_transfer::{
 use revy_server_runtime::RuntimeError;
 use revy_server_runtime::config::ServerConfigSource;
 use revy_server_runtime::runtime::{
-    AdminSubject, AdminUpgradeRuntimeView, ExecutableChildActivated,
+    AdminSubject, AdminSurfaceReloadRequest, AdminUpgradeRuntimeView, ExecutableChildActivated,
     ExecutableChildRuntimePrepared, ExecutableChildSocketResources, ExecutableParentCommitHold,
     ExecutableUpgradeOutcomePending, ServerSupervisor,
 };
@@ -36,7 +35,7 @@ use {
     revy_runtime_transfer::UnixArenaDescriptor,
     std::ffi::OsStr,
     std::mem::{size_of, zeroed},
-    std::os::fd::{AsFd, AsRawFd, FromRawFd, IntoRawFd, OwnedFd, RawFd},
+    std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd, RawFd},
     std::os::unix::net::UnixStream as StdUnixStream,
     std::ptr,
     tokio::net::UnixStream,
@@ -45,7 +44,6 @@ use {
 #[cfg(windows)]
 use {
     revy_runtime_transfer::WindowsArenaName,
-    std::os::windows::io::{BorrowedSocket, IntoRawSocket},
     tokio::net::windows::named_pipe::{
         ClientOptions, NamedPipeClient, NamedPipeServer, ServerOptions,
     },
@@ -838,7 +836,9 @@ impl PendingExecutableChild {
         }
     }
 
-    pub(crate) async fn report_committed(mut self) -> Result<ChildStatusAuthority, RuntimeError> {
+    pub(crate) async fn report_committed(
+        mut self,
+    ) -> Result<Option<ChildStatusAuthority>, RuntimeError> {
         let mut control = self.control.take().ok_or_else(|| {
             RuntimeError::Config("child commit control was already consumed".to_string())
         })?;
@@ -849,12 +849,21 @@ impl PendingExecutableChild {
         })?;
         let resume_duration_us = activated.resume_duration_us();
         let child_epoch_revision = self.child_epoch_revision;
-        control
-            .send(Payload::Committed(CommittedV1 {
-                child_epoch_revision,
-                resume_duration_us,
-            }))
-            .await?;
+        let acknowledgement = control.send(Payload::Committed(CommittedV1 {
+            child_epoch_revision,
+            resume_duration_us,
+        }));
+        match tokio::time::timeout(CONTROL_TIMEOUT, acknowledgement).await {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => {
+                eprintln!("activated child could not acknowledge cutover: {error}");
+                return Ok(None);
+            }
+            Err(_) => {
+                eprintln!("activated child timed out acknowledging cutover");
+                return Ok(None);
+            }
+        }
         let task = tokio::spawn(async move {
             let mut report_published = false;
             while let Ok(envelope) = control.receive().await {
@@ -887,7 +896,7 @@ impl PendingExecutableChild {
                     .await;
             }
         });
-        Ok(ChildStatusAuthority { task })
+        Ok(Some(ChildStatusAuthority { task }))
     }
 }
 
@@ -900,6 +909,7 @@ impl Drop for ChildStatusAuthority {
 pub(crate) async fn try_prepare_executable_child(
     args: &[String],
     config_source: ServerConfigSource,
+    admin_reload: &mpsc::Sender<AdminSurfaceReloadRequest>,
 ) -> Result<Option<PendingExecutableChild>, RuntimeError> {
     if !args.iter().any(|argument| argument == CHILD_ARGUMENT) {
         return Ok(None);
@@ -911,7 +921,8 @@ pub(crate) async fn try_prepare_executable_child(
             process_id,
         }))
         .await?;
-    let prepared = prepare_transferred_child(&mut control, config_source).await;
+    let prepared =
+        prepare_transferred_child(&mut control, config_source, admin_reload.clone()).await;
     match prepared {
         Ok(mut pending) => {
             pending.control = Some(control);
@@ -932,6 +943,7 @@ pub(crate) async fn try_prepare_executable_child(
 async fn prepare_transferred_child(
     control: &mut ChildControl,
     config_source: ServerConfigSource,
+    admin_reload: mpsc::Sender<AdminSurfaceReloadRequest>,
 ) -> Result<PendingExecutableChild, RuntimeError> {
     let bootstrap = match control.receive_payload().await? {
         Payload::Bootstrap(bootstrap) => bootstrap,
@@ -1028,7 +1040,7 @@ async fn prepare_transferred_child(
         .checked_add(1)
         .ok_or_else(|| RuntimeError::Config("child epoch revision overflow".to_string()))?;
     let committed = child.commit(&commit)?;
-    let runtime = ServerSupervisor::boot_executable_child(committed).await?;
+    let runtime = ServerSupervisor::boot_executable_child(committed, Some(admin_reload)).await?;
     Ok(PendingExecutableChild {
         runtime: Some(runtime),
         activated: None,
@@ -1091,14 +1103,10 @@ fn encode_admin_surfaces(
         let mut resources = Vec::with_capacity(instance.handoff_resources.len());
         for resource in &instance.handoff_resources {
             let value = match &resource.resource {
-                AdminSurfaceResource::Bytes(bytes) => {
-                    AdminSurfaceTransferValue::Bytes(bytes.clone())
-                }
-                AdminSurfaceResource::NativeHandle {
-                    handle_kind,
-                    raw_handle,
-                } => {
-                    let socket = duplicate_admin_socket(*raw_handle, target)?;
+                HandoffResource::Bytes(bytes) => AdminSurfaceTransferValue::Bytes(bytes.clone()),
+                HandoffResource::TcpListener(listener) => {
+                    let socket =
+                        ExportedSocket::duplicate(listener, target).map_err(transfer_error)?;
                     let offset = u32::try_from(sockets.len()).map_err(|_| {
                         RuntimeError::Config("admin native socket count exceeds u32".to_string())
                     })?;
@@ -1108,7 +1116,7 @@ fn encode_admin_surfaces(
                         })?;
                     sockets.push(socket);
                     AdminSurfaceTransferValue::NativeSocket {
-                        handle_kind: handle_kind.clone(),
+                        handle_kind: "tcp-listener".to_string(),
                         native_handle_index,
                     }
                 }
@@ -1222,7 +1230,7 @@ fn decode_native_resources(
                 .map(|resource| {
                     let value = match resource.value {
                         AdminSurfaceTransferValue::Bytes(bytes) => {
-                            AdminSurfaceResource::Bytes(bytes)
+                            HandoffResource::Bytes(bytes)
                         }
                         AdminSurfaceTransferValue::NativeSocket {
                             handle_kind,
@@ -1241,10 +1249,12 @@ fn decode_native_resources(
                                         "admin native socket {native_handle_index} is unavailable"
                                     ))
                                 })?;
-                            AdminSurfaceResource::NativeHandle {
-                                handle_kind,
-                                raw_handle: import_admin_socket(socket)?,
+                            if handle_kind != "tcp-listener" {
+                                return Err(RuntimeError::Config(format!(
+                                    "unsupported admin native resource {handle_kind}"
+                                )));
                             }
+                            HandoffResource::TcpListener(import_admin_socket(socket)?)
                         }
                     };
                     Ok(PausedAdminSurfaceResource {
@@ -1838,39 +1848,15 @@ async fn open_child_control() -> Result<
 }
 
 #[cfg(windows)]
-fn duplicate_admin_socket(
-    raw_handle: u64,
-    target: SocketTransferTarget,
-) -> Result<ExportedSocket, RuntimeError> {
-    let raw = usize::try_from(raw_handle)
-        .map_err(|_| RuntimeError::Config("admin socket does not fit RawSocket".to_string()))?;
-    // SAFETY: the admin surface returned a live borrowed socket authority for transfer.
-    let borrowed = unsafe { BorrowedSocket::borrow_raw(raw as _) };
-    ExportedSocket::duplicate(&borrowed, target).map_err(transfer_error)
+fn import_admin_socket(socket: ExportedSocket) -> Result<std::net::TcpListener, RuntimeError> {
+    Ok(std::net::TcpListener::from(
+        socket.import().map_err(transfer_error)?,
+    ))
 }
 
 #[cfg(unix)]
-fn duplicate_admin_socket(
-    raw_handle: u64,
-    target: SocketTransferTarget,
-) -> Result<ExportedSocket, RuntimeError> {
-    let raw = i32::try_from(raw_handle)
-        .map_err(|_| RuntimeError::Config("admin socket does not fit RawFd".to_string()))?;
-    // SAFETY: the admin surface returned a live borrowed descriptor for transfer.
-    let borrowed = unsafe { std::os::fd::BorrowedFd::borrow_raw(raw) };
-    ExportedSocket::duplicate(&borrowed, target).map_err(transfer_error)
-}
-
-#[cfg(windows)]
-fn import_admin_socket(socket: ExportedSocket) -> Result<u64, RuntimeError> {
-    let socket = socket.import().map_err(transfer_error)?.into_raw_socket();
-    Ok(socket as u64)
-}
-
-#[cfg(unix)]
-fn import_admin_socket(socket: ExportedSocket) -> Result<u64, RuntimeError> {
-    u64::try_from(socket.into_owned().into_raw_fd())
-        .map_err(|_| RuntimeError::Config("imported admin fd is negative".to_string()))
+fn import_admin_socket(socket: ExportedSocket) -> Result<std::net::TcpListener, RuntimeError> {
+    Ok(std::net::TcpListener::from(socket.into_owned()))
 }
 
 #[cfg(unix)]
@@ -2194,7 +2180,11 @@ fn decode_hex<const N: usize>(encoded: &str) -> Result<[u8; N], RuntimeError> {
 
 #[cfg(test)]
 mod tests {
-    use super::{RuntimeError, TransferArenaFactory, TransferId};
+    use super::{
+        ChildCommitOutcome, CommittedV1, Duration, Payload, RuntimeError, StatusV1,
+        TransferArenaFactory, TransferId, TransferSequenceV1, await_child_commit, read_envelope,
+        status_v1, transfer_error, write_envelope,
+    };
 
     #[tokio::test]
     async fn late_partial_commit_acknowledgement_survives_reconciliation()

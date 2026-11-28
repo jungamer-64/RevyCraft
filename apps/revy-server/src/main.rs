@@ -15,7 +15,8 @@ use crate::process_surfaces::{
 use revy_server_runtime::RuntimeError;
 use revy_server_runtime::config::ServerConfigSource;
 use revy_server_runtime::runtime::{
-    AdminControlPlaneHandle, AdminSubject, ServerSupervisor, format_runtime_status_summary,
+    AdminControlPlaneHandle, AdminSubject, AdminSurfaceReloadRequest, ServerSupervisor,
+    format_runtime_status_summary,
 };
 use std::ffi::OsString;
 use std::path::PathBuf;
@@ -89,6 +90,7 @@ fn upgrade_control_plane(
 async fn run_server_process(
     server: Arc<ServerSupervisor>,
     control_plane: AdminControlPlaneHandle,
+    mut admin_reload_rx: mpsc::Receiver<AdminSurfaceReloadRequest>,
     admin_surface_resume: Option<Vec<PausedAdminSurfaceInstance>>,
     mut startup_mode: ProcessStartupMode,
     handoff_coordinator: Arc<ExecutableHandoffCoordinator>,
@@ -102,27 +104,33 @@ async fn run_server_process(
         .set_surface_control_sender(surface_control_tx.clone())
         .await;
 
-    let mut admin_surfaces = AdminSurfaceSupervisor::new(
-        Arc::clone(&server),
-        control_plane.clone(),
-        surface_control_tx,
-    );
+    let mut admin_surfaces =
+        AdminSurfaceSupervisor::new(Arc::clone(&server), control_plane.clone());
     let startup_result = if let Some(paused_instances) = admin_surface_resume {
         admin_surfaces.resume_from_upgrade(paused_instances).await
     } else {
-        admin_surfaces.reconcile().await
+        admin_surfaces.start_initial().await
     };
     if let Err(error) = startup_result {
         if let ProcessStartupMode::TransferredChild(pending_child) = &mut startup_mode {
             pending_child.report_error(&error).await;
         }
+        if let Err(cleanup) = admin_surfaces.shutdown_current().await {
+            eprintln!("failed to stop partially prepared admin surfaces: {cleanup}");
+        }
         return Err(error);
     }
 
     let mut child_status_authority: Option<ChildStatusAuthority> = None;
-    if let ProcessStartupMode::TransferredChild(pending_child) = startup_mode {
-        admin_surfaces.activate_after_upgrade_commit()?;
-        child_status_authority = Some(pending_child.report_committed().await?);
+    if let ProcessStartupMode::TransferredChild(mut pending_child) = startup_mode {
+        if let Err(error) = admin_surfaces.activate_imported() {
+            pending_child.report_error(&error).await;
+            if let Err(cleanup) = admin_surfaces.shutdown_current().await {
+                eprintln!("failed to stop transferred admin surfaces: {cleanup}");
+            }
+            return Err(error);
+        }
+        child_status_authority = pending_child.report_committed().await?;
         eprintln!("runtime transfer phase: child committed cutover");
     }
 
@@ -138,20 +146,22 @@ async fn run_server_process(
 
     loop {
         tokio::select! {
+            Some(request) = admin_reload_rx.recv() => admin_surfaces.reload(request).await,
+            result = admin_surfaces.observe_retirement(), if admin_surfaces.has_retiring() => {
+                if let Err(error) = result {
+                    eprintln!("retiring admin surface failed: {error}");
+                }
+            }
             Some(surface_command) = surface_control_rx.recv() => {
                 match surface_command {
                     ProcessSurfaceCommand::PauseForUpgrade { ack_tx } => {
-                        let paused = admin_surfaces.pause_for_upgrade().await?;
-                        let _ = ack_tx.send(Ok(PausedProcessSurfaces {
-                            admin_surfaces: paused,
-                        }));
+                        let result = admin_surfaces.pause_for_upgrade().await
+                            .map(|admin_surfaces| PausedProcessSurfaces { admin_surfaces });
+                        let _ = ack_tx.send(result);
                     }
                     ProcessSurfaceCommand::ResumeAfterUpgradeRollback { paused, ack_tx } => {
-                        if !paused.admin_surfaces.is_empty() {
-                            admin_surfaces
-                                .resume_after_upgrade_rollback(paused.admin_surfaces)?;
-                        }
-                        let _ = ack_tx.send(Ok(()));
+                        let result = admin_surfaces.resume_after_upgrade_rollback(paused.admin_surfaces);
+                        let _ = ack_tx.send(result);
                     }
                 }
             }
@@ -173,17 +183,18 @@ async fn run_server_process(
         }
     }
 
+    drop(admin_reload_rx);
     if handoff_coordinator.take_parent_retirement().await {
         // The upgrade callback can still be returning the committed report. The paused surfaces
         // own those in-flight responses; drain them before process exit closes their sockets.
-        admin_surfaces.shutdown_current()?;
+        admin_surfaces.shutdown_current().await?;
         drop(child_status_authority);
         drop(control_plane);
         drop(handoff_coordinator);
         return Ok(());
     }
 
-    admin_surfaces.shutdown_current()?;
+    admin_surfaces.shutdown_current().await?;
     drop(control_plane);
     drop(child_status_authority);
     drop(handoff_coordinator);
@@ -195,8 +206,9 @@ async fn run_server_process(
 async fn main() -> Result<(), RuntimeError> {
     let args = std::env::args().collect::<Vec<_>>();
     let config_source = resolve_server_config_source();
+    let (admin_reload_tx, admin_reload_rx) = mpsc::channel(1);
     if let Some(mut pending_child) =
-        try_prepare_executable_child(&args, config_source.clone()).await?
+        try_prepare_executable_child(&args, config_source.clone(), &admin_reload_tx).await?
     {
         let admin_surface_resume = pending_child.take_admin_surfaces();
         let server = pending_child.activate_runtime().await?;
@@ -205,6 +217,7 @@ async fn main() -> Result<(), RuntimeError> {
         return run_server_process(
             server,
             control_plane,
+            admin_reload_rx,
             Some(admin_surface_resume),
             ProcessStartupMode::TransferredChild(pending_child),
             coordinator,
@@ -212,12 +225,13 @@ async fn main() -> Result<(), RuntimeError> {
         .await;
     }
 
-    let server = Arc::new(ServerSupervisor::boot(config_source).await?);
+    let server = Arc::new(ServerSupervisor::boot(config_source, Some(admin_reload_tx)).await?);
     let coordinator = Arc::new(ExecutableHandoffCoordinator::new(Arc::clone(&server)));
     let control_plane = upgrade_control_plane(&server, &coordinator);
     run_server_process(
         server,
         control_plane,
+        admin_reload_rx,
         None,
         ProcessStartupMode::Normal,
         coordinator,

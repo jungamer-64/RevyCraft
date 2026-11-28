@@ -17,7 +17,7 @@ use mc_plugin_contract::codec::admin::{
 };
 use mc_plugin_contract::codec::admin_surface::{
     AdminSurfaceEndpointView, AdminSurfaceInstanceDeclaration, AdminSurfacePauseView,
-    AdminSurfaceResource, AdminSurfaceStatusView,
+    AdminSurfaceResource, AdminSurfaceStatusView, TCP_LISTENER_RESOURCE,
 };
 use mc_plugin_sdk_rust::admin_surface::{
     AdminSurfaceHost, AdminSurfaceHostLease, RustAdminSurfacePlugin, SdkAdminSurfaceHost,
@@ -76,11 +76,6 @@ struct AdminGrpcService {
 
 type ArcAuthMap = Arc<HashMap<String, String>>;
 
-enum ListenerSource {
-    Bind(SocketAddr),
-    Inherited(std::net::TcpListener),
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum AcceptLoopMode {
     Running,
@@ -104,7 +99,7 @@ struct AdminGrpcServerHandle {
     // before returning across the plugin ABI, after which the library may unload.
     runtime: tokio::runtime::Runtime,
     local_addr: SocketAddr,
-    handoff_listener: Option<std::net::TcpListener>,
+    handoff_listener: std::net::TcpListener,
     serve_mode: Arc<AtomicU8>,
     accept_mode_tx: watch::Sender<AcceptLoopMode>,
     shutdown_tx: watch::Sender<bool>,
@@ -148,33 +143,35 @@ impl RustAdminSurfacePlugin for GrpcAdminSurfacePlugin {
         _instance_id: &str,
         surface_config_path: Option<&str>,
     ) -> Result<AdminSurfaceInstanceDeclaration, String> {
-        let _config = load_surface_config(surface_config_path)?;
+        let config = load_surface_config(surface_config_path)?;
         Ok(AdminSurfaceInstanceDeclaration {
             principals: Vec::new(),
             required_process_resources: Vec::new(),
             supports_upgrade_handoff: true,
+            tcp_listen_address: Some(config.bind_addr),
         })
     }
 
-    fn start(
+    fn prepare(
         &self,
         instance_id: &str,
         host: SdkAdminSurfaceHost<'_>,
         surface_config_path: Option<&str>,
     ) -> Result<AdminSurfaceStatusView, String> {
         let config = load_surface_config(surface_config_path)?;
+        let listener = tcp_listener_from_resource(
+            host.take_process_resource(TCP_LISTENER_RESOURCE)?
+                .ok_or_else(|| {
+                    "gRPC admin surface did not receive its prepared listener".to_string()
+                })?,
+        )?;
         let host = host.acquire_lease()?;
         let mut instances = self
             .instances
             .lock()
             .expect("admin-surface grpc mutex should not be poisoned");
         ensure_instance_absent(&instances, instance_id)?;
-        let handle = spawn_admin_grpc_server(
-            &config,
-            host,
-            ListenerSource::Bind(config.bind_addr),
-            AcceptLoopMode::Running,
-        )?;
+        let handle = spawn_admin_grpc_server(&config, host, listener)?;
         let status = handle.status_view();
         instances.insert(
             instance_id.to_string(),
@@ -209,10 +206,9 @@ impl RustAdminSurfacePlugin for GrpcAdminSurfacePlugin {
                 ));
             }
         };
-        let mut handle = handle;
         let listener_resource =
             listener_resource_from_tcp_listener(handle.export_handoff_listener()?)?;
-        host.publish_handoff_resource("listener", &listener_resource)?;
+        host.publish_handoff_resource(TCP_LISTENER_RESOURCE, &listener_resource)?;
         self.instances
             .lock()
             .expect("admin-surface grpc mutex should not be poisoned")
@@ -240,12 +236,7 @@ impl RustAdminSurfacePlugin for GrpcAdminSurfacePlugin {
         ensure_instance_absent(&instances, instance_id)?;
         let listener = take_handoff_listener(&host)?;
         let host = host.acquire_lease()?;
-        let handle = spawn_admin_grpc_server(
-            &config,
-            host,
-            ListenerSource::Inherited(listener),
-            AcceptLoopMode::Paused,
-        )?;
+        let handle = spawn_admin_grpc_server(&config, host, listener)?;
         let status = handle.status_view();
         instances.insert(
             instance_id.to_string(),
@@ -254,10 +245,11 @@ impl RustAdminSurfacePlugin for GrpcAdminSurfacePlugin {
         Ok(status)
     }
 
-    fn activate_after_upgrade_commit(
+    fn set_admission(
         &self,
         instance_id: &str,
         _host: SdkAdminSurfaceHost<'_>,
+        accepting: bool,
     ) -> Result<(), String> {
         let instances = self
             .instances
@@ -267,7 +259,8 @@ impl RustAdminSurfacePlugin for GrpcAdminSurfacePlugin {
         else {
             return Err(format!("gRPC admin surface `{instance_id}` is not active"));
         };
-        handle.activate_after_upgrade_commit()
+        handle.set_admission(accepting);
+        Ok(())
     }
 
     fn resume_after_upgrade_rollback(
@@ -281,7 +274,7 @@ impl RustAdminSurfacePlugin for GrpcAdminSurfacePlugin {
             .expect("admin-surface grpc mutex should not be poisoned");
         match instances.remove(instance_id) {
             Some(GrpcSurfaceInstanceState::Paused { config, handle }) => {
-                handle.activate_after_upgrade_commit()?;
+                handle.set_admission(true);
                 let status = handle.status_view();
                 instances.insert(
                     instance_id.to_string(),
@@ -404,9 +397,11 @@ fn load_surface_config(path: Option<&str>) -> Result<LoadedGrpcSurfaceConfig, St
 }
 
 fn take_handoff_listener(host: &SdkAdminSurfaceHost<'_>) -> Result<std::net::TcpListener, String> {
-    let resource = host.take_handoff_resource("listener")?.ok_or_else(|| {
-        "gRPC admin surface did not receive a listener handoff resource".to_string()
-    })?;
+    let resource = host
+        .take_handoff_resource(TCP_LISTENER_RESOURCE)?
+        .ok_or_else(|| {
+            "gRPC admin surface did not receive a listener handoff resource".to_string()
+        })?;
     tcp_listener_from_resource(resource)
 }
 
@@ -577,8 +572,7 @@ impl AdminControlPlane for AdminGrpcService {
 fn spawn_admin_grpc_server(
     config: &LoadedGrpcSurfaceConfig,
     host: AdminSurfaceHostLease,
-    listener_source: ListenerSource,
-    initial_accept_mode: AcceptLoopMode,
+    handoff_listener: std::net::TcpListener,
 ) -> Result<AdminGrpcServerHandle, String> {
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
@@ -587,14 +581,6 @@ fn spawn_admin_grpc_server(
         .build()
         .map_err(|error| format!("failed to build admin gRPC runtime: {error}"))?;
     let runtime_scope = runtime.enter();
-    let handoff_listener = match listener_source {
-        ListenerSource::Bind(bind_addr) => {
-            std::net::TcpListener::bind(bind_addr).map_err(|error| {
-                format!("failed to bind admin gRPC listener on {bind_addr}: {error}")
-            })?
-        }
-        ListenerSource::Inherited(listener) => listener,
-    };
     let local_addr = handoff_listener
         .local_addr()
         .map_err(|error| error.to_string())?;
@@ -605,8 +591,8 @@ fn spawn_admin_grpc_server(
         .set_nonblocking(true)
         .map_err(|error| error.to_string())?;
     let listener = TcpListener::from_std(listener).map_err(|error| error.to_string())?;
-    let (accept_mode_tx, accept_mode_rx) = watch::channel(initial_accept_mode);
-    let serve_mode = Arc::new(AtomicU8::new(initial_accept_mode.as_u8()));
+    let (accept_mode_tx, accept_mode_rx) = watch::channel(AcceptLoopMode::Paused);
+    let serve_mode = Arc::new(AtomicU8::new(AcceptLoopMode::Paused.as_u8()));
     let (incoming_tx, incoming_rx) = mpsc::channel::<Result<TcpStream, std::io::Error>>(32);
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let service = AdminGrpcService {
@@ -629,7 +615,7 @@ fn spawn_admin_grpc_server(
     Ok(AdminGrpcServerHandle {
         runtime,
         local_addr,
-        handoff_listener: Some(handoff_listener),
+        handoff_listener,
         serve_mode,
         accept_mode_tx,
         shutdown_tx,
@@ -688,22 +674,22 @@ impl AdminGrpcServerHandle {
         }
     }
 
-    fn export_handoff_listener(&mut self) -> Result<std::net::TcpListener, String> {
-        let listener = self.handoff_listener.take().ok_or_else(|| {
-            "admin gRPC server did not retain a listener for upgrade handoff".to_string()
+    fn export_handoff_listener(&self) -> Result<std::net::TcpListener, String> {
+        let listener = self.handoff_listener.try_clone().map_err(|error| {
+            format!("failed to duplicate admin gRPC listener for handoff: {error}")
         })?;
-        self.serve_mode
-            .store(AcceptLoopMode::Paused.as_u8(), Ordering::SeqCst);
-        let _ = self.accept_mode_tx.send(AcceptLoopMode::Paused);
+        self.set_admission(false);
         Ok(listener)
     }
 
-    fn activate_after_upgrade_commit(&self) -> Result<(), String> {
-        self.serve_mode
-            .store(AcceptLoopMode::Running.as_u8(), Ordering::SeqCst);
-        self.accept_mode_tx
-            .send(AcceptLoopMode::Running)
-            .map_err(|_| "admin gRPC accept loop was not available".to_string())
+    fn set_admission(&self, accepting: bool) {
+        let mode = if accepting {
+            AcceptLoopMode::Running
+        } else {
+            AcceptLoopMode::Paused
+        };
+        self.serve_mode.store(mode.as_u8(), Ordering::SeqCst);
+        self.accept_mode_tx.send_replace(mode);
     }
 
     fn join(self) -> Result<(), String> {

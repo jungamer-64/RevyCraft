@@ -359,3 +359,37 @@ impl PluginFailureDispatch {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reload_candidate_policy_does_not_change_active_failure_dispatch() -> Result<(), RuntimeError>
+    {
+        let dispatch = PluginFailureDispatch::new(PluginFailureMatrix {
+            gameplay: PluginFailureAction::Skip,
+            ..PluginFailureMatrix::default()
+        });
+        let artifact = ArtifactIdentity {
+            source: "candidate".to_string(),
+            modified_at: std::time::UNIX_EPOCH,
+        };
+        dispatch.handle_candidate_failure(
+            PluginKind::Gameplay,
+            PluginFailureStage::Reload,
+            PluginFailureAction::Quarantine,
+            "gameplay",
+            artifact.clone(),
+            "candidate initialization failed",
+        )?;
+        assert!(dispatch.is_artifact_quarantined("gameplay", &artifact));
+        assert_eq!(
+            dispatch.handle_runtime_failure(PluginKind::Gameplay, "gameplay", "runtime failure"),
+            PluginFailureAction::Skip
+        );
+        assert!(!dispatch.is_active_quarantined("gameplay"));
+        assert!(dispatch.take_pending_fatal_error().is_none());
+        Ok(())
+    }
+}
