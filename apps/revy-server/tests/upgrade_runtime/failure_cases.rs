@@ -24,3 +24,32 @@ async fn grpc_upgrade_invalid_executable_path_preserves_active_runtime() -> Test
 
     kill_server(&mut child)
 }
+
+#[tokio::test]
+async fn child_exit_before_hello_releases_the_upgrade() -> TestResult<()> {
+    let _guard = upgrade_test_lock().lock().await;
+    let server = PreparedServer::remote_admin("grpc-upgrade-child-exits-before-hello")?;
+    let (mut parent, _logs) = server.spawn_logged("grpc-upgrade-child-exits-before-hello")?;
+    let result = async {
+        let mut client = server.wait_for_client(Duration::from_secs(5)).await?;
+        // The Rust test executable rejects the transfer argument and exits without a Hello.
+        let non_candidate = std::env::current_exe()?;
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            expect_upgrade_error(
+                &mut client,
+                non_candidate
+                    .to_str()
+                    .ok_or("non-UTF-8 test executable path")?,
+                Code::FailedPrecondition,
+                "early child exit should abort the upgrade",
+            ),
+        )
+        .await??;
+        assert!(fetch_status(&mut client).await?.upgrade.is_none());
+        Ok(())
+    }
+    .await;
+    kill_server(&mut parent)?;
+    result
+}

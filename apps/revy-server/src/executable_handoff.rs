@@ -27,6 +27,8 @@ use std::io::Write;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
+use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::process::{Child, Command};
 use tokio::sync::{Mutex, mpsc, oneshot, watch};
 
 #[cfg(unix)]
@@ -163,6 +165,8 @@ struct EncodedAdminSurfaces {
     sockets: Vec<ExportedSocket>,
 }
 
+struct ProvisionalChild(Option<Child>);
+
 struct ParentControl {
     transport: ParentTransport,
     sequence: TransferSequenceV1,
@@ -251,32 +255,29 @@ impl ExecutableHandoffCoordinator {
             .prepare_executable_upgrade(Arc::clone(&arena))
             .await?;
         let mut preparing = Some(staged.begin_preparing().await?);
-        let (mut child, mut control, child_pid) =
-            match spawn_child(&executable_path, transfer_id, authentication_token, &arena).await {
-                Ok(spawned) => spawned,
-                Err(error) => {
-                    let rollback = preparing
-                        .take()
-                        .expect("preparing authority is present")
-                        .abort_preparation()
-                        .await;
-                    return Err(combine_precommit(error, rollback, Ok(())));
-                }
-            };
-        if let Err(error) = control.receive_hello(authentication_token, child_pid).await {
-            terminate_child(&mut child);
-            let rollback = preparing
-                .take()
-                .expect("preparing authority is present")
-                .abort_preparation()
-                .await;
-            return Err(combine_precommit(error, rollback, Ok(())));
-        }
+        let (mut child, mut control, child_pid) = match spawn_authenticated_child(
+            &executable_path,
+            transfer_id,
+            authentication_token,
+            &arena,
+        )
+        .await
+        {
+            Ok(spawned) => spawned,
+            Err(error) => {
+                let rollback = preparing
+                    .take()
+                    .expect("preparing authority is present")
+                    .abort_preparation()
+                    .await;
+                return Err(combine_precommit(error, rollback, Ok(())));
+            }
+        };
 
         let target = match SocketTransferTarget::new(child_pid).map_err(transfer_error) {
             Ok(target) => target,
             Err(error) => {
-                terminate_child(&mut child);
+                child.terminate().await;
                 let rollback = preparing
                     .take()
                     .expect("preparing authority is present")
@@ -293,7 +294,7 @@ impl ExecutableHandoffCoordinator {
         {
             Ok(directory) => directory,
             Err(error) => {
-                terminate_child(&mut child);
+                child.terminate().await;
                 let rollback = preparing
                     .take()
                     .expect("preparing authority is present")
@@ -310,7 +311,7 @@ impl ExecutableHandoffCoordinator {
         {
             Ok(network) => network,
             Err(error) => {
-                terminate_child(&mut child);
+                child.terminate().await;
                 let rollback = preparing
                     .take()
                     .expect("preparing authority is present")
@@ -322,7 +323,7 @@ impl ExecutableHandoffCoordinator {
         let (network, child_sockets) = match network.transfer_sockets() {
             Ok(transfer) => transfer,
             Err(error) => {
-                terminate_child(&mut child);
+                child.terminate().await;
                 let rollback = preparing
                     .take()
                     .expect("preparing authority is present")
@@ -334,7 +335,7 @@ impl ExecutableHandoffCoordinator {
         let paused_surfaces = match self.pause_process_surfaces().await {
             Ok(paused) => paused,
             Err(error) => {
-                terminate_child(&mut child);
+                child.terminate().await;
                 let rollback = preparing
                     .take()
                     .expect("preparing authority is present")
@@ -347,6 +348,7 @@ impl ExecutableHandoffCoordinator {
         let transaction = self
             .prepare_child_and_freeze(
                 &mut control,
+                &mut child,
                 preparing.take().expect("preparing authority is present"),
                 network,
                 current_directory,
@@ -360,24 +362,24 @@ impl ExecutableHandoffCoordinator {
         let (pending_parent, committed) = match transaction {
             Ok(committed) => committed,
             Err(PreCommitFailure::Preparing(error, preparing)) => {
-                terminate_child(&mut child);
+                child.terminate().await;
                 let rollback = preparing.abort_preparation().await;
                 let surfaces = self.resume_process_surfaces(paused_surfaces).await;
                 return Err(combine_precommit(error, rollback, surfaces));
             }
             Err(PreCommitFailure::Frozen(error, frozen)) => {
-                terminate_child(&mut child);
                 let rollback = frozen.abort().await;
+                child.terminate().await;
                 let surfaces = self.resume_process_surfaces(paused_surfaces).await;
                 return Err(combine_precommit(error, rollback, surfaces));
             }
             Err(PreCommitFailure::RuntimeRestored(error)) => {
-                terminate_child(&mut child);
+                child.terminate().await;
                 let surfaces = self.resume_process_surfaces(paused_surfaces).await;
                 return Err(combine_precommit(error, Ok(()), surfaces));
             }
             Err(PreCommitFailure::FailClosed(error)) => {
-                terminate_child(&mut child);
+                child.terminate().await;
                 *self.parent_retirement.lock().await = Some(ParentRetirementAuthority::FailClosed);
                 self.request_process_exit().await;
                 return Err(error);
@@ -431,6 +433,7 @@ impl ExecutableHandoffCoordinator {
     async fn prepare_child_and_freeze(
         &self,
         control: &mut ParentControl,
+        child: &mut ProvisionalChild,
         preparing: revy_server_runtime::runtime::ExecutableUpgradePreparing,
         network: revy_server_runtime::runtime::ExecutableNetworkPrepared,
         current_directory: revy_server_runtime::runtime::ExecutableDirectoryPrestage,
@@ -720,6 +723,8 @@ impl ExecutableHandoffCoordinator {
             Ok(pending) => pending,
             Err(error) => return Err(PreCommitFailure::FailClosed(error)),
         };
+        // From this point the child may receive the authority even if sending fails.
+        child.release();
         if let Err(error) = control.send(Payload::Commit(commit)).await {
             return Ok((pending_parent, ChildCommitOutcome::Uncertain(error)));
         }
@@ -1353,54 +1358,17 @@ impl ParentControl {
     }
 
     async fn await_committed(&mut self, child_epoch_revision: u64) -> ChildCommitOutcome {
-        match tokio::time::timeout(CONTROL_TIMEOUT, self.receive()).await {
-            Ok(Ok(envelope)) => match envelope.payload {
-                Some(Payload::Committed(committed))
-                    if committed.child_epoch_revision == child_epoch_revision =>
-                {
-                    ChildCommitOutcome::Committed {
-                        child_epoch_revision,
-                        resume_duration_us: committed.resume_duration_us,
-                    }
-                }
-                Some(Payload::Error(error)) => {
-                    ChildCommitOutcome::Uncertain(RuntimeError::Config(format!(
-                        "child rejected commit after authority transfer: {}",
-                        error.message
-                    )))
-                }
-                payload => ChildCommitOutcome::Uncertain(RuntimeError::Config(format!(
-                    "child returned {} after Commit",
-                    payload_name(payload.as_ref())
-                ))),
-            },
-            Ok(Err(error)) => ChildCommitOutcome::Uncertain(error),
-            Err(_) => {
-                let status = self
-                    .send(Payload::Status(StatusV1 {
-                        payload: Some(status_v1::Payload::Query(StatusQueryV1 {
-                            expected_child_epoch_revision: child_epoch_revision,
-                        })),
-                    }))
-                    .await;
-                if status.is_ok()
-                    && let Ok(Ok(envelope)) =
-                        tokio::time::timeout(CONTROL_TIMEOUT, self.receive()).await
-                    && let Some(Payload::Status(StatusV1 {
-                        payload: Some(status_v1::Payload::Committed(committed)),
-                    })) = envelope.payload
-                    && committed.child_epoch_revision == child_epoch_revision
-                {
-                    return ChildCommitOutcome::Committed {
-                        child_epoch_revision,
-                        resume_duration_us: committed.resume_duration_us,
-                    };
-                }
-                ChildCommitOutcome::Uncertain(RuntimeError::Config(
-                    "child commit outcome could not be reconciled".to_string(),
-                ))
-            }
-        }
+        #[cfg(windows)]
+        let stream = &mut self.transport.pipe;
+        #[cfg(unix)]
+        let stream = &mut self.transport.stream;
+        await_child_commit(
+            stream,
+            &mut self.sequence,
+            child_epoch_revision,
+            CONTROL_TIMEOUT,
+        )
+        .await
     }
 
     async fn finalize_report(
@@ -1415,24 +1383,30 @@ impl ParentControl {
             })),
         }))
         .await?;
-        let envelope = tokio::time::timeout(CONTROL_TIMEOUT, self.receive())
-            .await
-            .map_err(|_| {
-                RuntimeError::Config("child cutover report publication timed out".to_string())
-            })??;
-        match envelope.payload {
-            Some(Payload::Status(StatusV1 {
-                payload: Some(status_v1::Payload::Committed(committed)),
-            })) if committed.child_epoch_revision == child_epoch_revision
-                && committed.report_published =>
-            {
-                Ok(())
+        tokio::time::timeout(CONTROL_TIMEOUT, async {
+            loop {
+                match self.receive().await?.payload {
+                    Some(Payload::Status(StatusV1 {
+                        payload: Some(status_v1::Payload::Committed(committed)),
+                    })) if committed.child_epoch_revision == child_epoch_revision => {
+                        if committed.report_published {
+                            return Ok(());
+                        }
+                        // A response to the reconciliation query may precede this acknowledgement.
+                    }
+                    payload => {
+                        return Err(RuntimeError::Config(format!(
+                            "parent expected committed report status, received {}",
+                            payload_name(payload.as_ref())
+                        )));
+                    }
+                }
             }
-            payload => Err(RuntimeError::Config(format!(
-                "parent expected committed report status, received {}",
-                payload_name(payload.as_ref())
-            ))),
-        }
+        })
+        .await
+        .map_err(|_| {
+            RuntimeError::Config("child cutover report publication timed out".to_string())
+        })?
     }
 
     async fn send_native(
@@ -1441,6 +1415,75 @@ impl ParentControl {
         sockets: &[ExportedSocket],
     ) -> Result<(), RuntimeError> {
         self.transport.send_native(arena, sockets).await
+    }
+}
+
+async fn await_child_commit(
+    stream: &mut (impl AsyncRead + AsyncWrite + Unpin),
+    sequence: &mut TransferSequenceV1,
+    child_epoch_revision: u64,
+    timeout: Duration,
+) -> ChildCommitOutcome {
+    let (mut reader, mut writer) = tokio::io::split(stream);
+    // Retain the read across both waits. The first deadline can expire partway through a frame.
+    let mut receive = std::pin::pin!(read_envelope(&mut reader));
+    let (response, queried) = match tokio::time::timeout(timeout, receive.as_mut()).await {
+        Ok(result) => (result, false),
+        Err(_) => {
+            let reconciliation = tokio::time::timeout(timeout, async {
+                let query = sequence.next_outbound(Payload::Status(StatusV1 {
+                    payload: Some(status_v1::Payload::Query(StatusQueryV1 {
+                        expected_child_epoch_revision: child_epoch_revision,
+                    })),
+                }))?;
+                write_envelope(&mut writer, &query).await?;
+                receive.await
+            })
+            .await;
+            match reconciliation {
+                Ok(result) => (result, true),
+                Err(_) => {
+                    return ChildCommitOutcome::Uncertain(RuntimeError::Config(
+                        "child commit outcome could not be reconciled".to_string(),
+                    ));
+                }
+            }
+        }
+    };
+    let envelope = match response.and_then(|envelope| {
+        sequence.accept_inbound(&envelope)?;
+        Ok(envelope)
+    }) {
+        Ok(envelope) => envelope,
+        Err(error) => return ChildCommitOutcome::Uncertain(transfer_error(error)),
+    };
+    let resume_duration_us = match envelope.payload {
+        Some(Payload::Committed(committed))
+            if committed.child_epoch_revision == child_epoch_revision =>
+        {
+            committed.resume_duration_us
+        }
+        Some(Payload::Status(StatusV1 {
+            payload: Some(status_v1::Payload::Committed(committed)),
+        })) if queried && committed.child_epoch_revision == child_epoch_revision => {
+            committed.resume_duration_us
+        }
+        Some(Payload::Error(error)) => {
+            return ChildCommitOutcome::Uncertain(RuntimeError::Config(format!(
+                "child rejected commit after authority transfer: {}",
+                error.message
+            )));
+        }
+        payload => {
+            return ChildCommitOutcome::Uncertain(RuntimeError::Config(format!(
+                "child returned {} after Commit",
+                payload_name(payload.as_ref())
+            )));
+        }
+    };
+    ChildCommitOutcome::Committed {
+        child_epoch_revision,
+        resume_duration_us,
     }
 }
 
@@ -1604,13 +1647,76 @@ impl ChildTransport {
     }
 }
 
-#[cfg(windows)]
-async fn spawn_child(
+impl ProvisionalChild {
+    async fn terminate(&mut self) {
+        if let Some(mut child) = self.0.take()
+            && let Err(error) = child.kill().await
+        {
+            eprintln!("failed to terminate transfer candidate: {error}");
+        }
+    }
+
+    fn release(&mut self) {
+        drop(self.0.take());
+    }
+}
+
+impl Drop for ProvisionalChild {
+    fn drop(&mut self) {
+        if let Some(child) = self.0.as_mut()
+            && let Err(error) = child.start_kill()
+        {
+            eprintln!("failed to terminate dropped transfer candidate: {error}");
+        }
+    }
+}
+
+async fn spawn_authenticated_child(
     executable: &str,
     transfer_id: TransferId,
     authentication_token: [u8; revy_runtime_transfer::AUTHENTICATION_TOKEN_BYTES],
     arena: &SharedTransferArena,
-) -> Result<(std::process::Child, ParentControl, u32), RuntimeError> {
+) -> Result<(ProvisionalChild, ParentControl, u32), RuntimeError> {
+    let (mut child, mut control) =
+        spawn_child(executable, transfer_id, authentication_token, arena)?;
+    let process = child.0.as_mut().expect("new child is provisional");
+    let pid = process.id().ok_or_else(|| {
+        RuntimeError::Config("transfer child exited before handshake".to_string())
+    })?;
+    let handshake = async {
+        #[cfg(windows)]
+        control.transport.pipe.connect().await?;
+        control.receive_hello(authentication_token, pid).await
+    };
+    let result = tokio::select! {
+        status = process.wait() => {
+            match status {
+                Ok(status) => Err(RuntimeError::Config(format!(
+                    "transfer child exited before handshake: {status}"
+                ))),
+                Err(error) => Err(RuntimeError::Io(error)),
+            }
+        }
+        result = tokio::time::timeout(CONTROL_TIMEOUT, handshake) => {
+            result.unwrap_or_else(|_| {
+                Err(RuntimeError::Config("transfer child handshake timed out".to_string()))
+            })
+        }
+    };
+    if let Err(error) = result {
+        child.terminate().await;
+        return Err(error);
+    }
+    Ok((child, control, pid))
+}
+
+#[cfg(windows)]
+fn spawn_child(
+    executable: &str,
+    transfer_id: TransferId,
+    authentication_token: [u8; revy_runtime_transfer::AUTHENTICATION_TOKEN_BYTES],
+    arena: &SharedTransferArena,
+) -> Result<(ProvisionalChild, ParentControl), RuntimeError> {
     let pipe_name = format!(
         r"\\.\pipe\revy-runtime-transfer-{}-{}",
         std::process::id(),
@@ -1622,7 +1728,7 @@ async fn spawn_child(
         .map_err(|error| {
             RuntimeError::Config(format!("failed to create transfer pipe: {error}"))
         })?;
-    let mut command = std::process::Command::new(executable);
+    let mut command = Command::new(executable);
     command
         .arg(CHILD_ARGUMENT)
         .env(PIPE_NAME_ENV, &pipe_name)
@@ -1634,51 +1740,43 @@ async fn spawn_child(
             "failed to spawn transfer child `{executable}`: {error}"
         ))
     })?;
-    let child_pid = child.id();
-    pipe.connect().await.map_err(|error| {
-        RuntimeError::Config(format!("failed to connect transfer pipe: {error}"))
-    })?;
     Ok((
-        child,
+        ProvisionalChild(Some(child)),
         ParentControl {
             transport: ParentTransport { pipe },
             sequence: TransferSequenceV1::new(transfer_id),
         },
-        child_pid,
     ))
 }
 
 #[cfg(unix)]
-async fn spawn_child(
+fn spawn_child(
     executable: &str,
     transfer_id: TransferId,
     authentication_token: [u8; revy_runtime_transfer::AUTHENTICATION_TOKEN_BYTES],
     _arena: &SharedTransferArena,
-) -> Result<(std::process::Child, ParentControl, u32), RuntimeError> {
+) -> Result<(ProvisionalChild, ParentControl), RuntimeError> {
     let (parent, child) = StdUnixStream::pair()?;
     clear_cloexec(child.as_raw_fd())?;
-    let mut command = std::process::Command::new(OsStr::new(executable));
+    let mut command = Command::new(OsStr::new(executable));
     command
         .arg(CHILD_ARGUMENT)
         .env(CONTROL_FD_ENV, child.as_raw_fd().to_string())
         .env(TRANSFER_ID_ENV, encode_hex(&transfer_id.as_bytes()))
         .env(AUTH_TOKEN_ENV, encode_hex(&authentication_token));
+    parent.set_nonblocking(true)?;
+    let stream = UnixStream::from_std(parent)?;
     let child_process = command.spawn().map_err(|error| {
         RuntimeError::Config(format!(
             "failed to spawn transfer child `{executable}`: {error}"
         ))
     })?;
-    let child_pid = child_process.id();
-    parent.set_nonblocking(true)?;
     Ok((
-        child_process,
+        ProvisionalChild(Some(child_process)),
         ParentControl {
-            transport: ParentTransport {
-                stream: UnixStream::from_std(parent)?,
-            },
+            transport: ParentTransport { stream },
             sequence: TransferSequenceV1::new(transfer_id),
         },
-        child_pid,
     ))
 }
 
@@ -2005,11 +2103,6 @@ fn validate_executable(path: &str) -> Result<(), RuntimeError> {
     Ok(())
 }
 
-fn terminate_child(child: &mut std::process::Child) {
-    let _ = child.kill();
-    let _ = child.wait();
-}
-
 fn combine_precommit(
     cause: RuntimeError,
     rollback: Result<(), RuntimeError>,
@@ -2102,6 +2195,60 @@ fn decode_hex<const N: usize>(encoded: &str) -> Result<[u8; N], RuntimeError> {
 #[cfg(test)]
 mod tests {
     use super::{RuntimeError, TransferArenaFactory, TransferId};
+
+    #[tokio::test]
+    async fn late_partial_commit_acknowledgement_survives_reconciliation()
+    -> Result<(), RuntimeError> {
+        use tokio::io::AsyncWriteExt;
+
+        let transfer_id = TransferId::from_bytes([42; 16]);
+        let (mut parent, mut child) = tokio::io::duplex(4096);
+        let mut parent_sequence = TransferSequenceV1::new(transfer_id);
+        let mut child_sequence = TransferSequenceV1::new(transfer_id);
+        let acknowledgement = child_sequence
+            .next_outbound(Payload::Committed(CommittedV1 {
+                child_epoch_revision: 2,
+                resume_duration_us: 17,
+            }))
+            .map_err(transfer_error)?;
+        let mut bytes = Vec::new();
+        write_envelope(&mut bytes, &acknowledgement)
+            .await
+            .map_err(transfer_error)?;
+        let (prefix, tail) = bytes.split_at(6);
+        child.write_all(prefix).await?;
+
+        let parent_wait = await_child_commit(
+            &mut parent,
+            &mut parent_sequence,
+            2,
+            Duration::from_millis(100),
+        );
+        let child_reply = async {
+            let query = read_envelope(&mut child).await.map_err(transfer_error)?;
+            child_sequence
+                .accept_inbound(&query)
+                .map_err(transfer_error)?;
+            assert!(matches!(
+                query.payload,
+                Some(Payload::Status(StatusV1 {
+                    payload: Some(status_v1::Payload::Query(_)),
+                }))
+            ));
+            child.write_all(tail).await?;
+            Ok::<(), RuntimeError>(())
+        };
+        let (outcome, reply) = tokio::join!(parent_wait, child_reply);
+        reply?;
+        assert!(matches!(
+            outcome,
+            ChildCommitOutcome::Committed {
+                child_epoch_revision: 2,
+                resume_duration_us: 17,
+            }
+        ));
+        Ok(())
+    }
 
     #[test]
     fn acknowledged_core_updates_leave_capacity_for_later_rounds() -> Result<(), RuntimeError> {

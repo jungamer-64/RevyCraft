@@ -27,7 +27,7 @@ revy-server-runtime = { path = "../../crates/runtime/revy-server-runtime" }
 revy-runtime-transfer = { path = "../../crates/runtime/revy-runtime-transfer" }
 serde_json.workspace = true
 serde.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["process"] }
 tokio-stream.workspace = true
 tonic.workspace = true
 libc = "0.2"
