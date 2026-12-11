@@ -20,6 +20,10 @@ async fn full_reload_rejects_unavailable_admin_listener_before_publication() -> 
     let result = async {
         let mut client = server.wait_for_client(READY_TIMEOUT).await?;
         let previous = fetch_status(&mut client).await?;
+        let level_dat = server.temp_path().join("world/level.dat");
+        if level_dat.try_exists()? {
+            return Err("fixture unexpectedly started with a saved world".into());
+        }
         replace_admin_config(
             &server,
             occupied.local_addr()?,
@@ -46,6 +50,9 @@ async fn full_reload_rejects_unavailable_admin_listener_before_publication() -> 
         let current = fetch_status(&mut client).await?;
         if current.motd != previous.motd || current.last_cutover != previous.last_cutover {
             return Err("failed listener bind published a runtime epoch".into());
+        }
+        if level_dat.try_exists()? {
+            return Err("failed reload wrote the running world's checkpoint".into());
         }
 
         // Changing the surface config path can reuse the live socket at the same address.

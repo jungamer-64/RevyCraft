@@ -184,11 +184,14 @@ pub(crate) fn import_storage_runtime_state(
     plugin_id: &str,
     generation: &StorageGeneration,
     runtime: &RuntimeReloadContext,
-) -> bool {
-    match generation.invoke(&StorageRequest::ImportRuntimeState {
-        world_dir: runtime.world_dir.display().to_string(),
+) -> Result<bool, RuntimeError> {
+    let scratch = tempfile::tempdir()?;
+    let imported = generation.invoke(&StorageRequest::ImportRuntimeState {
+        world_dir: scratch.path().display().to_string(),
         snapshot: runtime.snapshot.clone(),
-    }) {
+    });
+    scratch.close()?;
+    Ok(match imported {
         Ok(StorageResponse::Empty) => true,
         Ok(other) => {
             eprintln!(
@@ -200,5 +203,5 @@ pub(crate) fn import_storage_runtime_state(
             eprintln!("storage reload import failed for `{plugin_id}`: {error}");
             false
         }
-    }
+    })
 }

@@ -2145,6 +2145,7 @@ dependencies = [
  "revy-voxel-semantic",
  "serde",
  "sha2 0.11.3",
+ "tempfile",
  "thiserror",
  "toml",
  "uuid",

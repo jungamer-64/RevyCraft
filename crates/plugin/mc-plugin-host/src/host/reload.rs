@@ -275,11 +275,11 @@ impl ProfileArtifactKindOps for StorageArtifactOps {
         update: &PreparedProfileArtifactUpdate<Self::ProfileId, Self::Generation>,
         runtime: &RuntimeReloadContext,
     ) -> Result<bool, RuntimeError> {
-        Ok(import_storage_runtime_state(
+        import_storage_runtime_state(
             &update.plugin_id,
             &update.generation,
             runtime,
-        ))
+        )
     }
 
     fn validation_failure_message(
@@ -693,7 +693,7 @@ impl PluginHost {
                 &managed.package.plugin_id,
                 &managed.profile.current_generation(),
                 runtime,
-            )
+            )?
         {
             return Err(RuntimeError::Config(format!(
                 "storage runtime state import failed for `{}`",

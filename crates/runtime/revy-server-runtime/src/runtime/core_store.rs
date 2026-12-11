@@ -607,10 +607,6 @@ impl CoreStore {
             .is_some_and(|revision| revision > state.persisted_revision)
     }
 
-    pub(crate) fn world_dir(&self) -> &std::path::Path {
-        &self.world_dir
-    }
-
     pub(crate) async fn maybe_save(
         &self,
         reload_host: Option<&dyn RuntimePluginHost>,

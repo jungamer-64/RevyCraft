@@ -35,6 +35,8 @@ pub trait RustStoragePlugin: Send + Sync + 'static {
     }
 
     /// Imports runtime-specific state that was previously exported.
+    /// Reload validation supplies a disposable directory for this import. The candidate must
+    /// support importing a snapshot into an empty directory and release any files before return.
     ///
     /// # Errors
     ///

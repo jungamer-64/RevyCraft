@@ -19,7 +19,6 @@ use revy_voxel_semantic::{
     StorageCapabilitySet, WorldSnapshot,
 };
 use std::path::Path;
-use std::path::PathBuf;
 use std::sync::Arc;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -33,7 +32,6 @@ pub struct RuntimeReloadContext {
     pub protocol_sessions: Vec<ProtocolReloadSession>,
     pub gameplay_sessions: Vec<GameplaySessionSnapshot>,
     pub snapshot: WorldSnapshot,
-    pub world_dir: PathBuf,
 }
 
 pub trait GameplayProfileHandle: Send + Sync {

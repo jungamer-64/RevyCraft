@@ -103,7 +103,6 @@ impl RuntimeServer {
             protocol_sessions,
             gameplay_sessions,
             snapshot,
-            world_dir: active.core.world_dir().to_path_buf(),
         }
     }
 
