@@ -67,9 +67,15 @@ pub(crate) struct CoreProcessPrecopy {
 
 pub(crate) struct CoreCandidatePlan {
     base_revision: CoreRevision,
-    config: Option<revy_voxel_core::CoreConfig>,
+    reconfiguration: CoreReconfiguration,
     storage_profile: Arc<dyn StorageProfileHandle>,
     world_dir: PathBuf,
+}
+
+pub(crate) enum CoreReconfiguration {
+    Preserve,
+    PlayerLimit(u32),
+    Config(revy_voxel_core::CoreConfig),
 }
 
 pub(crate) struct CoreDeltaSeal {
@@ -288,7 +294,7 @@ impl CoreStore {
 
     pub(crate) async fn plan_candidate(
         &self,
-        config: Option<revy_voxel_core::CoreConfig>,
+        reconfiguration: CoreReconfiguration,
         storage_profile: Arc<dyn StorageProfileHandle>,
     ) -> (CoreCandidatePlan, Arc<Self>) {
         let mut state = self.state.lock().await;
@@ -301,7 +307,7 @@ impl CoreStore {
         };
         let plan = CoreCandidatePlan {
             base_revision: precopy.version.revision(),
-            config,
+            reconfiguration,
             storage_profile,
             world_dir: self.world_dir.clone(),
         };
@@ -673,17 +679,21 @@ impl CoreCandidatePlan {
     }
 
     pub(crate) fn materialize(&self, precopy: CorePrecopy) -> Arc<CoreStore> {
-        let active = if let Some(config) = self.config.clone() {
-            let mut mutation = CoreMutation::from_version(&precopy.version);
-            mutation.reconfigure(config);
-            mutation.prepare(Vec::new(), true).into_parts().0
-        } else {
-            precopy.version
-        };
-        let latest_dirty_revision = if self.config.is_some() {
-            Some(active.revision())
-        } else {
-            precopy.latest_dirty_revision
+        let (active, latest_dirty_revision) = match &self.reconfiguration {
+            CoreReconfiguration::Preserve => (precopy.version, precopy.latest_dirty_revision),
+            CoreReconfiguration::PlayerLimit(limit) => {
+                let mut mutation = CoreMutation::from_version(&precopy.version);
+                mutation.set_max_players(*limit);
+                let (version, _, _, _) = mutation.prepare(Vec::new(), false).into_parts();
+                (version, precopy.latest_dirty_revision)
+            }
+            CoreReconfiguration::Config(config) => {
+                let mut mutation = CoreMutation::from_version(&precopy.version);
+                mutation.reconfigure(config.clone());
+                let (version, _, _, _) = mutation.prepare(Vec::new(), true).into_parts();
+                let revision = version.revision();
+                (version, Some(revision))
+            }
         };
         Arc::new(CoreStore::from_handoff(
             CoreHandoff::from_committed(active),

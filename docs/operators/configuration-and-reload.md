@@ -203,7 +203,7 @@ active selection を固定したまま、managed plugin の artifact 差分だ�
 
 ### `reload runtime topology`
 
-最新 config を読みますが、active config に反映するのは `network` と `topology` だけです。現在の plugin selection、allowlist、profile map、buffer limit、failure policy、admin principal map、core state は維持します。
+最新 config の `network` と `topology` を反映します。`max_players` は一覧表示と新規ログインの受付上限に同時に適用します。接続中のプレイヤーは継続できます。 plugin selection、profile、buffer limit、failure policy、admin principal map、プレイ中の状態は維持します。
 
 主に反映される key:
 

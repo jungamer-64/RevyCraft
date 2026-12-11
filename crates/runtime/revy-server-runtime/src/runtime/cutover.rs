@@ -296,11 +296,27 @@ impl RuntimeServer {
             } else {
                 None
             };
-        let core_config = matches!(mode, RuntimeReloadMode::Core | RuntimeReloadMode::Full)
-            .then(|| SelectionResolver::core_config(&candidate_config));
+        let core_reconfiguration = match mode {
+            RuntimeReloadMode::Core | RuntimeReloadMode::Full => {
+                super::core_store::CoreReconfiguration::Config(SelectionResolver::core_config(
+                    &candidate_config,
+                ))
+            }
+            RuntimeReloadMode::Topology
+                if candidate_config.network.max_players
+                    != active.selection.config.network.max_players =>
+            {
+                super::core_store::CoreReconfiguration::PlayerLimit(
+                    candidate_config.network.max_players,
+                )
+            }
+            RuntimeReloadMode::Artifacts | RuntimeReloadMode::Topology => {
+                super::core_store::CoreReconfiguration::Preserve
+            }
+        };
         let (candidate_core_plan, candidate_core) = active
             .core
-            .plan_candidate(core_config, storage_profile)
+            .plan_candidate(core_reconfiguration, storage_profile)
             .await;
         let reloaded_plugin_ids = prepared_plugins
             .as_ref()

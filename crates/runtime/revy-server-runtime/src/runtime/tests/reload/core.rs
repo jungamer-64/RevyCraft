@@ -28,7 +28,13 @@ async fn resync_precopy_retains_events_across_many_core_revisions() -> Result<()
         &active.selection.config,
         &active.selection.loaded_plugins,
     )?;
-    let (plan, _) = active.core.plan_candidate(None, storage).await;
+    let (plan, _) = active
+        .core
+        .plan_candidate(
+            crate::runtime::core_store::CoreReconfiguration::Preserve,
+            storage,
+        )
+        .await;
     let mut expected = Vec::new();
     for index in 0..20_000 {
         let outcome = active

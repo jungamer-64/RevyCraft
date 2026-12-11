@@ -180,6 +180,7 @@ async fn topology_reload_toml_source_reads_updated_server_toml() -> Result<(), R
     updated.topology.default_bedrock_adapter = BE_924_ADAPTER_ID.into();
     updated.topology.enabled_bedrock_adapters = Some(vec![BE_924_ADAPTER_ID.into()]);
     updated.plugins.buffer_limits.protocol_response_bytes = 8192;
+    updated.network.max_players = 1;
     write_server_toml_for_reload(&config_path, &updated)?;
 
     let result = server.reload_runtime_topology().await?;
@@ -224,6 +225,27 @@ async fn topology_reload_toml_source_reads_updated_server_toml() -> Result<(), R
             .protocol_response_bytes,
         4096
     );
+
+    let codec = MinecraftWireCodec;
+    let (first, _) = connect_and_login_java_client(
+        tcp.local_addr,
+        &codec,
+        TestJavaProtocol::Je5,
+        "first",
+    )
+    .await?;
+    let mut second = connect_tcp(tcp.local_addr).await?;
+    write_packet(
+        &mut second,
+        &codec,
+        &encode_handshake(TestJavaProtocol::Je5.protocol_version(), 2)?,
+    )
+    .await?;
+    write_packet(&mut second, &codec, &login_start("second")).await?;
+    let rejected = read_packet(&mut second, &codec, &mut BytesMut::new()).await?;
+    assert_eq!(packet_id(&rejected), 0);
+    assert!(String::from_utf8_lossy(&rejected).contains("Server is full"));
+    drop(first);
 
     server.shutdown().await
 }
