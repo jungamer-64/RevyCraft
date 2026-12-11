@@ -77,22 +77,13 @@ fn listener_plan_includes_udp_binding_when_bedrock_is_enabled() -> Result<(), Ru
     let expected_bedrock_listener = default_bedrock_adapter
         .bedrock_listener_descriptor()
         .expect("bedrock adapter should expose listener metadata");
-    let expected_descriptor = default_bedrock_adapter.descriptor();
     let bedrock_metadata = plans[1]
         .bedrock_bind_metadata
         .as_ref()
         .expect("udp listener plan should keep bedrock metadata");
     assert_eq!(
-        bedrock_metadata.protocol_number,
-        expected_descriptor.protocol_number
-    );
-    assert_eq!(
         bedrock_metadata.raknet_version,
         expected_bedrock_listener.raknet_version
-    );
-    assert_eq!(
-        bedrock_metadata.game_version,
-        expected_bedrock_listener.game_version
     );
     Ok(())
 }

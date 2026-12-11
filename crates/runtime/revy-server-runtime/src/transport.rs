@@ -41,8 +41,6 @@ pub struct ListenerPlan {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BedrockBindMetadata {
-    pub game_version: String,
-    pub protocol_number: i32,
     pub raknet_version: u8,
 }
 
@@ -1076,7 +1074,12 @@ pub fn build_listener_plans(
                     config.topology.default_bedrock_adapter
                 ))
             })?;
-        let descriptor = default_bedrock_adapter.descriptor();
+        if default_bedrock_adapter.descriptor().protocol_number < 0 {
+            return Err(RuntimeError::Config(format!(
+                "default-bedrock-adapter `{}` must have a non-negative protocol number",
+                config.topology.default_bedrock_adapter
+            )));
+        }
         let bedrock_listener_descriptor = default_bedrock_adapter
             .bedrock_listener_descriptor()
             .ok_or_else(|| {
@@ -1090,8 +1093,6 @@ pub fn build_listener_plans(
             bind_addr: config.bind_addr(),
             adapter_ids: udp_adapter_ids,
             bedrock_bind_metadata: Some(BedrockBindMetadata {
-                game_version: bedrock_listener_descriptor.game_version,
-                protocol_number: descriptor.protocol_number,
                 raknet_version: bedrock_listener_descriptor.raknet_version,
             }),
         });
@@ -1101,7 +1102,6 @@ pub fn build_listener_plans(
 
 pub async fn bind_transport_listener(
     plan: ListenerPlan,
-    config: &ServerConfig,
 ) -> Result<BoundTransportListener, RuntimeError> {
     match plan.transport {
         TransportKind::Tcp => Ok(BoundTransportListener::Tcp {
@@ -1116,18 +1116,8 @@ pub async fn bind_transport_listener(
             })?;
             let listener = RakNetServer::<RakNetBound>::bind(RakNetServerConfig {
                 bind_addr: plan.bind_addr,
-                motd: config.network.motd.clone(),
                 server_name: "RevyCraft".to_string(),
-                game_version: metadata.game_version,
-                protocol_number: u32::try_from(metadata.protocol_number).map_err(|_| {
-                    RuntimeError::Config(format!(
-                        "bedrock protocol number {} must be non-negative",
-                        metadata.protocol_number
-                    ))
-                })?,
                 raknet_version: metadata.raknet_version,
-                max_players: config.network.max_players,
-                online_players: 0,
                 server_guid: 0,
                 budgets: RakNetBudgets::default(),
             })

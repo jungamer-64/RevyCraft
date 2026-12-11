@@ -24,12 +24,21 @@ pub struct Frozen;
 pub struct ServerConfig {
     pub bind_addr: SocketAddr,
     pub server_name: String,
-    pub game_version: String,
-    pub protocol_number: u32,
     pub raknet_version: u8,
     pub server_guid: i64,
     pub budgets: RakNetBudgets,
 }
+
+/// Game server state used to answer an unconnected Bedrock discovery request.
+pub struct DiscoveryStatus {
+    pub motd: String,
+    pub game_version: String,
+    pub protocol_number: u32,
+    pub online_players: usize,
+    pub max_players: u32,
+}
+
+pub type DiscoverySource = Arc<dyn Fn(SocketAddr) -> Option<DiscoveryStatus> + Send + Sync>;
 
 pub struct RakNetServer<State> {
     shared: Arc<ServerShared>,
@@ -114,28 +123,17 @@ impl RakNetServer<Bound> {
         })
     }
 
-    #[must_use]
-    pub fn start(self) -> RakNetServer<Serving> {
-        self.start_with_receive_authority(true)
-    }
-
     /// Starts the socket router without granting receive authority.
     ///
     /// A pre-bound candidate listener uses this state until its runtime epoch is committed.
     #[must_use]
     pub fn start_paused(self) -> RakNetServer<ReceivePaused> {
-        self.start_with_receive_authority(false)
-    }
-
-    fn start_with_receive_authority<State>(self, receive_enabled: bool) -> RakNetServer<State> {
         let accept_capacity = self.shared.config.budgets.max_peers.max(1);
         let (accept_tx, accept_rx) = mpsc::channel(accept_capacity);
         let (control_tx, control_rx) = mpsc::channel(1);
         let shared = Arc::clone(&self.shared);
         tokio::spawn(async move {
-            Router::new(shared, accept_tx)
-                .run(control_rx, !receive_enabled)
-                .await;
+            Router::new(shared, accept_tx).run(control_rx).await;
         });
         RakNetServer {
             shared: self.shared,
@@ -329,7 +327,10 @@ impl RakNetServer<ReceivePaused> {
         Ok(imported)
     }
 
-    pub async fn resume_receive(mut self) -> Result<RakNetServer<Serving>, RakNetError> {
+    pub async fn resume_receive(
+        mut self,
+        discovery: DiscoverySource,
+    ) -> Result<RakNetServer<Serving>, RakNetError> {
         let serving = self
             .serving
             .take()
@@ -337,7 +338,10 @@ impl RakNetServer<ReceivePaused> {
         let (reply_tx, reply_rx) = oneshot::channel();
         serving
             .control_tx
-            .send(RouterCommand::ResumeReceive { reply_tx })
+            .send(RouterCommand::Resume {
+                discovery,
+                reply_tx,
+            })
             .await
             .map_err(|_| RakNetError::Closed)?;
         reply_rx.await.map_err(|_| RakNetError::Closed)??;
@@ -358,7 +362,10 @@ impl RakNetServer<Frozen> {
             .expect("frozen server should own its sealed snapshot")
     }
 
-    pub async fn resume(mut self) -> Result<RakNetServer<Serving>, RakNetError> {
+    pub async fn resume(
+        mut self,
+        discovery: DiscoverySource,
+    ) -> Result<RakNetServer<Serving>, RakNetError> {
         let serving = self
             .serving
             .take()
@@ -366,7 +373,10 @@ impl RakNetServer<Frozen> {
         let (reply_tx, reply_rx) = oneshot::channel();
         serving
             .control_tx
-            .send(RouterCommand::Resume { reply_tx })
+            .send(RouterCommand::Resume {
+                discovery,
+                reply_tx,
+            })
             .await
             .map_err(|_| RakNetError::Closed)?;
         reply_rx.await.map_err(|_| RakNetError::Closed)??;
@@ -420,9 +430,6 @@ enum RouterCommand {
     PauseReceive {
         reply_tx: oneshot::Sender<()>,
     },
-    ResumeReceive {
-        reply_tx: oneshot::Sender<Result<(), RakNetError>>,
-    },
     ImportPeers {
         peers: Vec<ValidatedPeerSnapshot>,
         reply_tx: oneshot::Sender<Result<Vec<RakNetPeer<FrozenPeer>>, RakNetError>>,
@@ -431,6 +438,7 @@ enum RouterCommand {
         reply_tx: oneshot::Sender<Result<ServerSnapshot, RakNetError>>,
     },
     Resume {
+        discovery: DiscoverySource,
         reply_tx: oneshot::Sender<Result<(), RakNetError>>,
     },
     Transfer {
@@ -458,29 +466,18 @@ impl Router {
         }
     }
 
-    async fn run(
-        mut self,
-        mut control_rx: mpsc::Receiver<RouterCommand>,
-        mut receive_paused: bool,
-    ) {
+    async fn run(mut self, mut control_rx: mpsc::Receiver<RouterCommand>) {
         let mut receive_buffer = vec![0_u8; self.shared.config.budgets.max_datagram_bytes];
+        let mut discovery = None;
         let mut frozen = false;
         loop {
-            if frozen || receive_paused {
+            let Some(active_discovery) = discovery.as_ref() else {
                 let Some(command) = control_rx.recv().await else {
                     break;
                 };
                 match command {
                     RouterCommand::PauseReceive { reply_tx } => {
-                        receive_paused = true;
                         let _ = reply_tx.send(());
-                    }
-                    RouterCommand::ResumeReceive { reply_tx } => {
-                        let result = self.resume_peers().await;
-                        if result.is_ok() {
-                            receive_paused = false;
-                        }
-                        let _ = reply_tx.send(result);
                     }
                     RouterCommand::ImportPeers { peers, reply_tx } => {
                         let _ = reply_tx.send(self.import_peers(peers));
@@ -496,11 +493,14 @@ impl Router {
                         }
                         let _ = reply_tx.send(result);
                     }
-                    RouterCommand::Resume { reply_tx } => {
+                    RouterCommand::Resume {
+                        discovery: source,
+                        reply_tx,
+                    } => {
                         let result = self.resume_peers().await;
                         if result.is_ok() {
                             frozen = false;
-                            receive_paused = false;
+                            discovery = Some(source);
                         }
                         let _ = reply_tx.send(result);
                     }
@@ -514,7 +514,7 @@ impl Router {
                     }
                 }
                 continue;
-            }
+            };
             tokio::select! {
                 command = control_rx.recv() => {
                     let Some(command) = command else {
@@ -522,11 +522,8 @@ impl Router {
                     };
                     match command {
                         RouterCommand::PauseReceive { reply_tx } => {
-                            receive_paused = true;
+                            discovery = None;
                             let _ = reply_tx.send(());
-                        }
-                        RouterCommand::ResumeReceive { reply_tx } => {
-                            let _ = reply_tx.send(Ok(()));
                         }
                         RouterCommand::ImportPeers { reply_tx, .. } => {
                             let _ = reply_tx.send(Err(RakNetError::Wire(
@@ -537,11 +534,12 @@ impl Router {
                             let result = self.freeze_peers().await;
                             if result.is_ok() {
                                 frozen = true;
+                                discovery = None;
                             }
                             let _ = reply_tx.send(result);
                         }
-                        RouterCommand::Resume { reply_tx } => {
-                            receive_paused = false;
+                        RouterCommand::Resume { discovery: source, reply_tx } => {
+                            discovery = Some(source);
                             let _ = reply_tx.send(Ok(()));
                         }
                         RouterCommand::Transfer { reply_tx } => {
@@ -569,7 +567,7 @@ impl Router {
                         }
                     };
                     let bytes = &receive_buffer[..length];
-                    if self.route_packet(remote_addr, bytes).await.is_err() {
+                    if self.route_packet(remote_addr, bytes, active_discovery).await.is_err() {
                         self.peers.remove(&remote_addr);
                     }
                 }
@@ -581,9 +579,10 @@ impl Router {
         &mut self,
         remote_addr: SocketAddr,
         bytes: &[u8],
+        discovery: &DiscoverySource,
     ) -> Result<(), RakNetError> {
         if let Some(request) = decode_offline_request(bytes)? {
-            return self.handle_offline(remote_addr, request).await;
+            return self.handle_offline(remote_addr, request, discovery).await;
         }
         if let Some(peer) = self.peers.get(&remote_addr) {
             match peer.deliver(bytes.to_vec()) {
@@ -598,11 +597,26 @@ impl Router {
         &mut self,
         remote_addr: SocketAddr,
         request: OfflineRequest,
+        discovery: &DiscoverySource,
     ) -> Result<(), RakNetError> {
         match request {
             OfflineRequest::Ping { time } => {
-                let response =
-                    encode_unconnected_pong(time, self.shared.config.server_guid, &self.motd())?;
+                let local_addr = self.shared.socket.local_addr()?;
+                let Some(status) = discovery(local_addr) else {
+                    return Ok(());
+                };
+                let port = local_addr.port();
+                let guid = self.shared.config.server_guid;
+                let motd = format!(
+                    "MCPE;{};{};{};{};{};{guid};{};Survival;1;{port};{port};",
+                    status.motd,
+                    status.protocol_number,
+                    status.game_version,
+                    status.online_players,
+                    status.max_players,
+                    self.shared.config.server_name,
+                );
+                let response = encode_unconnected_pong(time, guid, &motd)?;
                 self.shared.socket.send_to(&response, remote_addr).await?;
             }
             OfflineRequest::OpenConnection1 { protocol, mtu } => {
@@ -802,7 +816,6 @@ impl Router {
             u16::try_from(self.shared.config.budgets.max_datagram_bytes).unwrap_or(u16::MAX);
         mtu.clamp(576, maximum.max(576))
     }
-
 }
 
 fn recoverable_udp_receive_error(error: &std::io::Error) -> bool {
@@ -868,16 +881,23 @@ mod tests {
     fn config() -> ServerConfig {
         ServerConfig {
             bind_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
-            motd: "paused router".to_string(),
             server_name: "RevyCraft".to_string(),
-            game_version: "test".to_string(),
-            protocol_number: 1,
             raknet_version: 11,
-            max_players: 8,
-            online_players: 0,
             server_guid: 7,
             budgets: RakNetBudgets::default(),
         }
+    }
+
+    fn discovery() -> DiscoverySource {
+        Arc::new(|_| {
+            Some(DiscoveryStatus {
+                motd: "paused router".to_string(),
+                game_version: "test".to_string(),
+                protocol_number: 1,
+                max_players: 8,
+                online_players: 0,
+            })
+        })
     }
 
     fn offline_ping() -> Vec<u8> {
@@ -922,7 +942,7 @@ mod tests {
                 .is_err()
         );
 
-        let _serving = paused.resume_receive().await.unwrap();
+        let _serving = paused.resume_receive(discovery()).await.unwrap();
         let length = tokio::time::timeout(Duration::from_secs(1), client.recv(&mut response))
             .await
             .unwrap()
@@ -961,7 +981,7 @@ mod tests {
             .unwrap();
         assert!(length > 4);
 
-        let _serving = paused.resume_receive().await.unwrap();
+        let _serving = paused.resume_receive(discovery()).await.unwrap();
     }
 
     #[tokio::test]
@@ -990,7 +1010,7 @@ mod tests {
         assert_eq!(sealed.accepted, expected.accepted);
         assert!(sealed.timeout_remaining <= expected.timeout_remaining);
 
-        let _serving = frozen.resume().await.unwrap();
+        let _serving = frozen.resume(discovery()).await.unwrap();
     }
 
     #[tokio::test]

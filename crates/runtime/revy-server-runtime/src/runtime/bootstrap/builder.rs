@@ -74,6 +74,7 @@ pub(crate) async fn boot_server(
         initial_generation_id,
         sessions.accepted_sender(),
         sessions.queued_accepts(),
+        authority.bedrock_discovery(),
     )?;
     let server = Arc::new(RuntimeServer {
         reload: ReloadCoordinator::new(
@@ -178,6 +179,7 @@ pub(crate) async fn boot_imported_server(
         parts.active_generation_id,
         sessions.accepted_sender(),
         sessions.queued_accepts(),
+        authority.bedrock_discovery(),
     )?;
     let server = Arc::new(RuntimeServer {
         reload: ReloadCoordinator::new(

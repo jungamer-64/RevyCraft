@@ -351,7 +351,11 @@ impl StagedCutover {
         );
         let prepared_topology = match server
             .topology_resources
-            .precommit_generation_reload(self.prepared_topology, &server.sessions)
+            .precommit_generation_reload(
+                self.prepared_topology,
+                &server.sessions,
+                server.authority.bedrock_discovery(),
+            )
             .await
         {
             Ok(prepared) => prepared,

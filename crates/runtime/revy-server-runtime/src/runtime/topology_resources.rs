@@ -369,8 +369,7 @@ impl TopologyResources {
             // an existing TCP-only port may be reserved or occupied for UDP. Established TCP
             // streams remain session-owned while both inactive candidate listeners are bound.
             (0, Some(udp_plan)) if !reuse_tcp || current_udp_binding.is_none() => {
-                new_bound_listeners =
-                    bind_ephemeral_transport_pair(tcp_plan, udp_plan, &candidate_config).await?;
+                new_bound_listeners = bind_ephemeral_transport_pair(tcp_plan, udp_plan).await?;
                 new_bound_listeners
                     .iter()
                     .map(crate::transport::BoundTransportListener::listener_binding)
@@ -381,7 +380,7 @@ impl TopologyResources {
                     let _ = reused_transports.insert(TransportKind::Tcp);
                     current_tcp_binding
                 } else {
-                    let listener = bind_transport_listener(tcp_plan, &candidate_config).await?;
+                    let listener = bind_transport_listener(tcp_plan).await?;
                     let binding = listener.listener_binding()?;
                     new_bound_listeners.push(listener);
                     binding
@@ -403,14 +402,13 @@ impl TopologyResources {
                             let _ = reused_transports.insert(TransportKind::Udp);
                             current_udp_binding
                         } else {
-                            let listener =
-                                bind_transport_listener(udp_plan, &candidate_config).await?;
+                            let listener = bind_transport_listener(udp_plan).await?;
                             let binding = listener.listener_binding()?;
                             new_bound_listeners.push(listener);
                             binding
                         }
                     } else {
-                        let listener = bind_transport_listener(udp_plan, &candidate_config).await?;
+                        let listener = bind_transport_listener(udp_plan).await?;
                         let binding = listener.listener_binding()?;
                         new_bound_listeners.push(listener);
                         binding
@@ -442,6 +440,7 @@ impl TopologyResources {
         &self,
         prepared: PreparedTopologyReload,
         sessions: &SessionRegistry,
+        discovery: revy_raknet::server::DiscoverySource,
     ) -> Result<PrecommittedTopologyReload, RuntimeError> {
         match prepared {
             PreparedTopologyReload::Noop(result) => Ok(PrecommittedTopologyReload::Noop(result)),
@@ -464,6 +463,7 @@ impl TopologyResources {
                         candidate_generation.generation_id,
                         sessions.accepted_sender(),
                         sessions.queued_accepts(),
+                        Arc::clone(&discovery),
                     ) {
                         Ok(worker) => worker,
                         Err(error) => {

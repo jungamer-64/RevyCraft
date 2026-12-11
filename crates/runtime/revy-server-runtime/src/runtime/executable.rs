@@ -3718,24 +3718,13 @@ fn imported_raknet_server_config(
                 "Bedrock listener was transferred without a default Bedrock adapter".to_string(),
             )
         })?;
-    let descriptor = adapter.descriptor();
     let listener = adapter.bedrock_listener_descriptor().ok_or_else(|| {
         RuntimeError::Config("default Bedrock adapter has no listener descriptor".to_string())
     })?;
     Ok(RakNetServerConfig {
         bind_addr: binding.local_addr,
-        motd: child.config.as_inner().network.motd.clone(),
         server_name: "RevyCraft".to_string(),
-        game_version: listener.game_version,
-        protocol_number: u32::try_from(descriptor.protocol_number).map_err(|_| {
-            RuntimeError::Config(format!(
-                "bedrock protocol number {} must be non-negative",
-                descriptor.protocol_number
-            ))
-        })?,
         raknet_version: listener.raknet_version,
-        max_players: child.config.as_inner().network.max_players,
-        online_players: 0,
         server_guid: 0,
         budgets: RakNetBudgets::default(),
     })

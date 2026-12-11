@@ -224,6 +224,34 @@ impl RuntimeAuthority {
         )
     }
 
+    pub(crate) fn bedrock_discovery(&self) -> revy_raknet::server::DiscoverySource {
+        let publication = Arc::clone(&self.active);
+        Arc::new(move |local_addr| {
+            let epoch = Arc::clone(
+                &publication
+                    .read()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner),
+            );
+            if !epoch.topology.listener_bindings.iter().any(|binding| {
+                binding.transport == mc_proto_common::TransportKind::Udp
+                    && binding.local_addr == local_addr
+            }) {
+                return None;
+            }
+            let adapter = epoch.topology.default_bedrock_adapter.as_ref()?;
+            let protocol_number = u32::try_from(adapter.descriptor().protocol_number).ok()?;
+            let listener = adapter.bedrock_listener_descriptor()?;
+            let players = epoch.core.version().player_summary();
+            Some(revy_raknet::server::DiscoveryStatus {
+                motd: epoch.selection.config.network.motd.clone(),
+                game_version: listener.game_version,
+                protocol_number,
+                online_players: players.online_players,
+                max_players: players.max_players,
+            })
+        })
+    }
+
     pub(crate) async fn enter_data_plane(&self) -> DataPlaneOperation {
         self.data_plane.enter().await
     }

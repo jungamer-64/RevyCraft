@@ -227,13 +227,9 @@ async fn topology_reload_toml_source_reads_updated_server_toml() -> Result<(), R
     );
 
     let codec = MinecraftWireCodec;
-    let (first, _) = connect_and_login_java_client(
-        tcp.local_addr,
-        &codec,
-        TestJavaProtocol::Je5,
-        "first",
-    )
-    .await?;
+    let (first, _) =
+        connect_and_login_java_client(tcp.local_addr, &codec, TestJavaProtocol::Je5, "first")
+            .await?;
     let mut second = connect_tcp(tcp.local_addr).await?;
     write_packet(
         &mut second,
@@ -245,6 +241,42 @@ async fn topology_reload_toml_source_reads_updated_server_toml() -> Result<(), R
     let rejected = read_packet(&mut second, &codec, &mut BytesMut::new()).await?;
     assert_eq!(packet_id(&rejected), 0);
     assert!(String::from_utf8_lossy(&rejected).contains("Server is full"));
+
+    updated.network.motd = "reloaded bedrock listing".to_string();
+    write_server_toml_for_reload(&config_path, &updated)?;
+    server.reload_runtime_topology().await?;
+    assert_eq!(udp_listener_addr(&server), udp.local_addr);
+    let requester = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
+    requester.connect(udp.local_addr).await?;
+    let mut ping = vec![1];
+    ping.extend_from_slice(&1_i64.to_be_bytes());
+    ping.extend_from_slice(&[
+        0x00, 0xff, 0xff, 0x00, 0xfe, 0xfe, 0xfe, 0xfe, 0xfd, 0xfd, 0xfd, 0xfd, 0x12, 0x34, 0x56,
+        0x78,
+    ]);
+    ping.extend_from_slice(&2_i64.to_be_bytes());
+    requester.send(&ping).await?;
+    let mut pong = [0; 1024];
+    let count = tokio::time::timeout(Duration::from_secs(3), requester.recv(&mut pong))
+        .await
+        .map_err(std::io::Error::other)??;
+    assert_eq!(pong[0], 0x1c);
+    assert!(count >= 35);
+    let fields: Vec<_> = std::str::from_utf8(&pong[35..count])
+        .map_err(std::io::Error::other)?
+        .split(';')
+        .collect();
+    assert_eq!(
+        &fields[..6],
+        [
+            "MCPE",
+            "reloaded bedrock listing",
+            "924",
+            "1.26.0",
+            "1",
+            "1"
+        ]
+    );
     drop(first);
 
     server.shutdown().await

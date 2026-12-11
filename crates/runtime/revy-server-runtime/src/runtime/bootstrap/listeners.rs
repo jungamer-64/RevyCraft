@@ -11,6 +11,7 @@ use crate::transport::{
 };
 use mc_plugin_host::registry::ProtocolRegistry;
 use mc_proto_common::TransportKind;
+use revy_raknet::server::DiscoverySource;
 use revy_raknet::{
     Frozen as RakNetFrozen, RakNetServer, ReceivePaused as RakNetReceivePaused,
     Serving as RakNetServing,
@@ -18,6 +19,7 @@ use revy_raknet::{
 use revy_runtime_transfer::{ExportedSocket, SocketTransferTarget};
 use std::collections::HashMap;
 use std::net::SocketAddr;
+use std::sync::Arc;
 use tokio::sync::{mpsc, oneshot, watch};
 
 const EPHEMERAL_DUAL_TRANSPORT_BIND_ATTEMPTS: usize = 32;
@@ -47,17 +49,16 @@ pub(super) async fn bind_runtime_listeners(
     let tcp_plan = tcp_plan
         .ok_or_else(|| RuntimeError::Config("no tcp listener plan was generated".to_string()))?;
     let bound_listeners = if udp_plan.is_some() && tcp_plan.bind_addr.port() == 0 {
-        bind_ephemeral_transport_pair(tcp_plan, udp_plan.expect("udp plan was checked"), config)
-            .await?
+        bind_ephemeral_transport_pair(tcp_plan, udp_plan.expect("udp plan was checked")).await?
     } else {
-        let tcp_listener = bind_transport_listener(tcp_plan, config).await?;
+        let tcp_listener = bind_transport_listener(tcp_plan).await?;
         let tcp_local_addr = tcp_listener_addr(&tcp_listener)?;
         let mut listeners = vec![tcp_listener];
         if let Some(mut udp_plan) = udp_plan {
             if udp_plan.bind_addr.port() == 0 {
                 udp_plan.bind_addr = SocketAddr::new(tcp_local_addr.ip(), tcp_local_addr.port());
             }
-            listeners.push(bind_transport_listener(udp_plan, config).await?);
+            listeners.push(bind_transport_listener(udp_plan).await?);
         }
         listeners
     };
@@ -86,7 +87,6 @@ fn tcp_listener_addr(listener: &BoundTransportListener) -> Result<SocketAddr, Ru
 pub(in crate::runtime) async fn bind_ephemeral_transport_pair(
     tcp_plan: crate::transport::ListenerPlan,
     udp_plan: crate::transport::ListenerPlan,
-    config: &ServerConfig,
 ) -> Result<Vec<BoundTransportListener>, RuntimeError> {
     let mut random_bytes = [0; 2];
     getrandom::fill(&mut random_bytes).map_err(std::io::Error::from)?;
@@ -96,14 +96,14 @@ pub(in crate::runtime) async fn bind_ephemeral_transport_pair(
         offset = (offset + DYNAMIC_PRIVATE_PORT_STRIDE) % DYNAMIC_PRIVATE_PORT_COUNT;
         let mut tcp_candidate = tcp_plan.clone();
         tcp_candidate.bind_addr.set_port(port);
-        let tcp = match bind_transport_listener(tcp_candidate, config).await {
+        let tcp = match bind_transport_listener(tcp_candidate).await {
             Ok(tcp) => tcp,
             Err(error) if transient_ephemeral_pair_collision(&error) => continue,
             Err(error) => return Err(error),
         };
         let mut udp_candidate = udp_plan.clone();
         udp_candidate.bind_addr.set_port(port);
-        match bind_transport_listener(udp_candidate, config).await {
+        match bind_transport_listener(udp_candidate).await {
             Ok(udp) => return Ok(vec![tcp, udp]),
             Err(error) if transient_ephemeral_pair_collision(&error) => {}
             Err(error) => return Err(error),
@@ -163,13 +163,9 @@ mod tests {
             transport: TransportKind::Udp,
             bind_addr,
             adapter_ids: Vec::new(),
-            bedrock_bind_metadata: Some(BedrockBindMetadata {
-                game_version: "1.26.0".to_string(),
-                protocol_number: 924,
-                raknet_version: 11,
-            }),
+            bedrock_bind_metadata: Some(BedrockBindMetadata { raknet_version: 11 }),
         };
-        let listeners = bind_ephemeral_transport_pair(tcp, udp, &ServerConfig::default()).await?;
+        let listeners = bind_ephemeral_transport_pair(tcp, udp).await?;
         assert_eq!(listeners.len(), 2);
         let tcp_binding = listeners[0].listener_binding()?;
         let udp_binding = listeners[1].listener_binding()?;
@@ -207,12 +203,14 @@ pub(super) fn spawn_listener_workers(
     generation_id: GenerationId,
     accepted_tx: mpsc::Sender<AcceptedGenerationSession>,
     queued_accepts: QueuedAcceptTracker,
+    discovery: DiscoverySource,
 ) -> Result<HashMap<TransportKind, TopologyListenerWorker>, RuntimeError> {
     spawn_listener_workers_with_state(
         bound_listeners,
         generation_id,
         accepted_tx,
         queued_accepts,
+        discovery,
         true,
     )
 }
@@ -222,12 +220,14 @@ pub(super) fn spawn_paused_listener_workers(
     generation_id: GenerationId,
     accepted_tx: mpsc::Sender<AcceptedGenerationSession>,
     queued_accepts: QueuedAcceptTracker,
+    discovery: DiscoverySource,
 ) -> Result<HashMap<TransportKind, TopologyListenerWorker>, RuntimeError> {
     spawn_listener_workers_with_state(
         bound_listeners,
         generation_id,
         accepted_tx,
         queued_accepts,
+        discovery,
         false,
     )
 }
@@ -237,6 +237,7 @@ fn spawn_listener_workers_with_state(
     generation_id: GenerationId,
     accepted_tx: mpsc::Sender<AcceptedGenerationSession>,
     queued_accepts: QueuedAcceptTracker,
+    discovery: DiscoverySource,
     serving: bool,
 ) -> Result<HashMap<TransportKind, TopologyListenerWorker>, RuntimeError> {
     let mut workers = HashMap::new();
@@ -246,6 +247,7 @@ fn spawn_listener_workers_with_state(
             generation_id,
             accepted_tx.clone(),
             queued_accepts.clone(),
+            Arc::clone(&discovery),
             serving,
         )?;
         if workers.insert(worker.transport, worker).is_some() {
@@ -262,8 +264,16 @@ pub(in crate::runtime) fn spawn_paused_listener_worker(
     generation_id: GenerationId,
     accepted_tx: mpsc::Sender<AcceptedGenerationSession>,
     queued_accepts: QueuedAcceptTracker,
+    discovery: DiscoverySource,
 ) -> Result<TopologyListenerWorker, RuntimeError> {
-    spawn_listener_worker_with_state(listener, generation_id, accepted_tx, queued_accepts, false)
+    spawn_listener_worker_with_state(
+        listener,
+        generation_id,
+        accepted_tx,
+        queued_accepts,
+        discovery,
+        false,
+    )
 }
 
 fn spawn_listener_worker_with_state(
@@ -271,6 +281,7 @@ fn spawn_listener_worker_with_state(
     generation_id: GenerationId,
     accepted_tx: mpsc::Sender<AcceptedGenerationSession>,
     queued_accepts: QueuedAcceptTracker,
+    discovery: DiscoverySource,
     serving: bool,
 ) -> Result<TopologyListenerWorker, RuntimeError> {
     let binding = listener.listener_binding()?;
@@ -344,23 +355,19 @@ fn spawn_listener_worker_with_state(
             let generation_rx = generation_rx;
             let mut serving_rx = serving_rx;
             let mut ingress_paused = false;
-            let mut authority = match (listener, serving) {
-                (BedrockListenerSocket::Bound(listener), true) => {
-                    BedrockListenerAuthority::Serving(Box::new((*listener).start()))
-                }
-                (BedrockListenerSocket::Bound(listener), false) => {
+            let mut authority = match listener {
+                BedrockListenerSocket::Bound(listener) => {
                     BedrockListenerAuthority::Paused(Box::new((*listener).start_paused()))
                 }
-                (BedrockListenerSocket::ReceivePaused(listener), false) => {
+                BedrockListenerSocket::ReceivePaused(listener) => {
                     BedrockListenerAuthority::Paused(listener)
-                }
-                (BedrockListenerSocket::ReceivePaused(_), true) => {
-                    unreachable!("imported Bedrock listeners must begin without receive authority")
                 }
             };
             loop {
                 let receive_enabled = *serving_rx.borrow() && !ingress_paused;
-                if let Err(error) = set_bedrock_receive(&mut authority, receive_enabled).await {
+                if let Err(error) =
+                    set_bedrock_receive(&mut authority, receive_enabled, &discovery).await
+                {
                     eprintln!("bedrock listener receive transition failed: {error}");
                     break;
                 }
@@ -380,6 +387,7 @@ fn spawn_listener_worker_with_state(
                                     &mut ingress_paused,
                                     published,
                                     &binding,
+                                    &discovery,
                                 ).await;
                             }
                         }
@@ -399,6 +407,7 @@ fn spawn_listener_worker_with_state(
                                     &mut ingress_paused,
                                     published,
                                     &binding,
+                                    &discovery,
                                 ).await;
                             }
                             accepted = listener.accept() => {
@@ -435,6 +444,7 @@ fn spawn_listener_worker_with_state(
                                     &mut ingress_paused,
                                     published,
                                     &binding,
+                                    &discovery,
                                 ).await;
                             }
                         }
@@ -492,18 +502,19 @@ enum BedrockListenerAuthority {
 async fn set_bedrock_receive(
     authority: &mut BedrockListenerAuthority,
     enabled: bool,
+    discovery: &DiscoverySource,
 ) -> Result<(), RuntimeError> {
     let current = std::mem::replace(authority, BedrockListenerAuthority::Transitioning);
     *authority = match (enabled, current) {
-        (true, BedrockListenerAuthority::Paused(listener)) => {
-            BedrockListenerAuthority::Serving(Box::new(listener.resume_receive().await?))
-        }
+        (true, BedrockListenerAuthority::Paused(listener)) => BedrockListenerAuthority::Serving(
+            Box::new(listener.resume_receive(Arc::clone(discovery)).await?),
+        ),
         (false, BedrockListenerAuthority::Serving(listener)) => {
             BedrockListenerAuthority::Paused(Box::new(listener.pause_receive().await?))
         }
-        (true, BedrockListenerAuthority::Frozen(listener)) => {
-            BedrockListenerAuthority::Serving(Box::new(listener.resume().await?))
-        }
+        (true, BedrockListenerAuthority::Frozen(listener)) => BedrockListenerAuthority::Serving(
+            Box::new(listener.resume(Arc::clone(discovery)).await?),
+        ),
         (false, frozen @ BedrockListenerAuthority::Frozen(_)) => frozen,
         (true, serving @ BedrockListenerAuthority::Serving(_)) => serving,
         (false, paused @ BedrockListenerAuthority::Paused(_)) => paused,
@@ -522,6 +533,7 @@ async fn apply_bedrock_ingress_command(
     ingress_paused: &mut bool,
     published: bool,
     binding: &ListenerBinding,
+    discovery: &DiscoverySource,
 ) {
     let (pause, ack_tx) = match command {
         ListenerIngressCommand::Pause { ack_tx } => (true, ack_tx),
@@ -565,7 +577,7 @@ async fn apply_bedrock_ingress_command(
         }
     };
     *ingress_paused = pause;
-    let result = set_bedrock_receive(authority, published && !pause).await;
+    let result = set_bedrock_receive(authority, published && !pause, discovery).await;
     let _ = ack_tx.send(result);
 }
 
