@@ -23,13 +23,10 @@ pub struct Frozen;
 #[derive(Clone, Debug)]
 pub struct ServerConfig {
     pub bind_addr: SocketAddr,
-    pub motd: String,
     pub server_name: String,
     pub game_version: String,
     pub protocol_number: u32,
     pub raknet_version: u8,
-    pub max_players: u32,
-    pub online_players: u32,
     pub server_guid: i64,
     pub budgets: RakNetBudgets,
 }
@@ -806,20 +803,6 @@ impl Router {
         mtu.clamp(576, maximum.max(576))
     }
 
-    fn motd(&self) -> String {
-        format!(
-            "MCPE;{};{};{};{};{};{};{};Survival;1;{};{};",
-            self.shared.config.motd,
-            self.shared.config.protocol_number,
-            self.shared.config.game_version,
-            self.shared.config.online_players,
-            self.shared.config.max_players,
-            self.shared.config.server_guid,
-            self.shared.config.server_name,
-            self.shared.config.bind_addr.port(),
-            self.shared.config.bind_addr.port(),
-        )
-    }
 }
 
 fn recoverable_udp_receive_error(error: &std::io::Error) -> bool {
