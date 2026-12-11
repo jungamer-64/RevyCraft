@@ -327,30 +327,16 @@ impl RakNetServer<ReceivePaused> {
         Ok(imported)
     }
 
+    /// Grants receive authority after all imported router-owned peers have resumed.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the router closed or a router-owned peer could not resume.
     pub async fn resume_receive(
-        mut self,
+        self,
         discovery: DiscoverySource,
     ) -> Result<RakNetServer<Serving>, RakNetError> {
-        let serving = self
-            .serving
-            .take()
-            .expect("receive-paused server should retain router control");
-        let (reply_tx, reply_rx) = oneshot::channel();
-        serving
-            .control_tx
-            .send(RouterCommand::Resume {
-                discovery,
-                reply_tx,
-            })
-            .await
-            .map_err(|_| RakNetError::Closed)?;
-        reply_rx.await.map_err(|_| RakNetError::Closed)??;
-        Ok(RakNetServer {
-            shared: self.shared,
-            serving: Some(serving),
-            frozen: None,
-            state: PhantomData,
-        })
+        self.resume_with_discovery(discovery).await
     }
 }
 
@@ -362,30 +348,16 @@ impl RakNetServer<Frozen> {
             .expect("frozen server should own its sealed snapshot")
     }
 
+    /// Restores router-owned peer timers and gives the router receive authority.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the router closed or resuming its peer set failed.
     pub async fn resume(
-        mut self,
+        self,
         discovery: DiscoverySource,
     ) -> Result<RakNetServer<Serving>, RakNetError> {
-        let serving = self
-            .serving
-            .take()
-            .expect("frozen server should retain router control");
-        let (reply_tx, reply_rx) = oneshot::channel();
-        serving
-            .control_tx
-            .send(RouterCommand::Resume {
-                discovery,
-                reply_tx,
-            })
-            .await
-            .map_err(|_| RakNetError::Closed)?;
-        reply_rx.await.map_err(|_| RakNetError::Closed)??;
-        Ok(RakNetServer {
-            shared: self.shared,
-            serving: Some(serving),
-            frozen: None,
-            state: PhantomData,
-        })
+        self.resume_with_discovery(discovery).await
     }
 
     pub async fn mark_transferred(mut self) -> Result<ServerSnapshot, RakNetError> {
@@ -407,6 +379,29 @@ impl RakNetServer<Frozen> {
 }
 
 impl<State> RakNetServer<State> {
+    async fn resume_with_discovery(
+        self,
+        discovery: DiscoverySource,
+    ) -> Result<RakNetServer<Serving>, RakNetError> {
+        let serving = self.serving.ok_or(RakNetError::Closed)?;
+        let (reply_tx, reply_rx) = oneshot::channel();
+        serving
+            .control_tx
+            .send(RouterCommand::Resume {
+                discovery,
+                reply_tx,
+            })
+            .await
+            .map_err(|_| RakNetError::Closed)?;
+        reply_rx.await.map_err(|_| RakNetError::Closed)??;
+        Ok(RakNetServer {
+            shared: self.shared,
+            serving: Some(serving),
+            frozen: None,
+            state: PhantomData,
+        })
+    }
+
     pub fn local_addr(&self) -> Result<SocketAddr, RakNetError> {
         Ok(self.shared.socket.local_addr()?)
     }
@@ -446,6 +441,12 @@ enum RouterCommand {
     },
 }
 
+enum RouterReceive {
+    Paused,
+    Serving(DiscoverySource),
+    Frozen,
+}
+
 struct Router {
     shared: Arc<ServerShared>,
     accept_tx: mpsc::Sender<RakNetPeer<Running>>,
@@ -468,96 +469,22 @@ impl Router {
 
     async fn run(mut self, mut control_rx: mpsc::Receiver<RouterCommand>) {
         let mut receive_buffer = vec![0_u8; self.shared.config.budgets.max_datagram_bytes];
-        let mut discovery = None;
-        let mut frozen = false;
+        let mut receive = RouterReceive::Paused;
         loop {
-            let Some(active_discovery) = discovery.as_ref() else {
-                let Some(command) = control_rx.recv().await else {
-                    break;
-                };
-                match command {
-                    RouterCommand::PauseReceive { reply_tx } => {
-                        let _ = reply_tx.send(());
-                    }
-                    RouterCommand::ImportPeers { peers, reply_tx } => {
-                        let _ = reply_tx.send(self.import_peers(peers));
-                    }
-                    RouterCommand::Freeze { reply_tx } => {
-                        let result = if frozen {
-                            self.snapshot_peers()
-                        } else {
-                            self.freeze_peers().await
-                        };
-                        if result.is_ok() {
-                            frozen = true;
-                        }
-                        let _ = reply_tx.send(result);
-                    }
-                    RouterCommand::Resume {
-                        discovery: source,
-                        reply_tx,
-                    } => {
-                        let result = self.resume_peers().await;
-                        if result.is_ok() {
-                            frozen = false;
-                            discovery = Some(source);
-                        }
-                        let _ = reply_tx.send(result);
-                    }
-                    RouterCommand::Transfer { reply_tx } => {
-                        let result = self.transfer_peers().await;
-                        let should_stop = result.is_ok();
-                        let _ = reply_tx.send(result);
-                        if should_stop {
-                            break;
-                        }
-                    }
-                }
-                continue;
-            };
+            let running = matches!(receive, RouterReceive::Serving(_));
             tokio::select! {
                 command = control_rx.recv() => {
-                    let Some(command) = command else {
+                    let Some(command) = command else { break };
+                    if self.apply_control(command, &mut receive).await {
                         break;
-                    };
-                    match command {
-                        RouterCommand::PauseReceive { reply_tx } => {
-                            discovery = None;
-                            let _ = reply_tx.send(());
-                        }
-                        RouterCommand::ImportPeers { reply_tx, .. } => {
-                            let _ = reply_tx.send(Err(RakNetError::Wire(
-                                "peer checkpoints require a receive-paused router".to_string(),
-                            )));
-                        }
-                        RouterCommand::Freeze { reply_tx } => {
-                            let result = self.freeze_peers().await;
-                            if result.is_ok() {
-                                frozen = true;
-                                discovery = None;
-                            }
-                            let _ = reply_tx.send(result);
-                        }
-                        RouterCommand::Resume { discovery: source, reply_tx } => {
-                            discovery = Some(source);
-                            let _ = reply_tx.send(Ok(()));
-                        }
-                        RouterCommand::Transfer { reply_tx } => {
-                            let result = self.transfer_peers().await;
-                            let should_stop = result.is_ok();
-                            let _ = reply_tx.send(result);
-                            if should_stop {
-                                break;
-                            }
-                        }
                     }
                 }
-                closed = self.closed_rx.recv() => {
+                closed = self.closed_rx.recv(), if running => {
                     if let Some(remote_addr) = closed {
                         self.peers.remove(&remote_addr);
                     }
                 }
-                received = self.shared.socket.recv_from(&mut receive_buffer) => {
+                received = self.shared.socket.recv_from(&mut receive_buffer), if running => {
                     let (length, remote_addr) = match received {
                         Ok(received) => received,
                         Err(error) if recoverable_udp_receive_error(&error) => continue,
@@ -566,13 +493,67 @@ impl Router {
                             break;
                         }
                     };
-                    let bytes = &receive_buffer[..length];
-                    if self.route_packet(remote_addr, bytes, active_discovery).await.is_err() {
+                    if let RouterReceive::Serving(discovery) = &receive
+                        && self.route_packet(remote_addr, &receive_buffer[..length], discovery).await.is_err()
+                    {
                         self.peers.remove(&remote_addr);
                     }
                 }
             }
         }
+    }
+
+    async fn apply_control(&mut self, command: RouterCommand, receive: &mut RouterReceive) -> bool {
+        match command {
+            RouterCommand::PauseReceive { reply_tx } => {
+                if matches!(receive, RouterReceive::Serving(_)) {
+                    *receive = RouterReceive::Paused;
+                }
+                let _ = reply_tx.send(());
+            }
+            RouterCommand::ImportPeers { peers, reply_tx } => {
+                let result = if matches!(receive, RouterReceive::Serving(_)) {
+                    Err(RakNetError::Wire(
+                        "peer checkpoints require a receive-paused router".to_string(),
+                    ))
+                } else {
+                    self.import_peers(peers)
+                };
+                let _ = reply_tx.send(result);
+            }
+            RouterCommand::Freeze { reply_tx } => {
+                let result = if matches!(receive, RouterReceive::Frozen) {
+                    self.snapshot_peers()
+                } else {
+                    self.freeze_peers().await
+                };
+                if result.is_ok() {
+                    *receive = RouterReceive::Frozen;
+                }
+                let _ = reply_tx.send(result);
+            }
+            RouterCommand::Resume {
+                discovery,
+                reply_tx,
+            } => {
+                let result = if matches!(receive, RouterReceive::Serving(_)) {
+                    Ok(())
+                } else {
+                    self.resume_peers().await
+                };
+                if result.is_ok() {
+                    *receive = RouterReceive::Serving(discovery);
+                }
+                let _ = reply_tx.send(result);
+            }
+            RouterCommand::Transfer { reply_tx } => {
+                let result = self.transfer_peers().await;
+                let should_stop = result.is_ok();
+                let _ = reply_tx.send(result);
+                return should_stop;
+            }
+        }
+        false
     }
 
     async fn route_packet(
