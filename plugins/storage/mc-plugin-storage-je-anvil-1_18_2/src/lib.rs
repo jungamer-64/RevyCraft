@@ -16,10 +16,9 @@ use mc_plugin_sdk_rust::export_plugin;
 use mc_plugin_sdk_rust::manifest::StaticPluginManifest;
 use mc_plugin_sdk_rust::storage::RustStoragePlugin;
 use mc_plugin_sdk_rust::{StorageCapability, StorageCapabilitySet, WorldSnapshot};
-use mc_storage_common::StorageError;
+use mc_storage_common::{AnvilWorld, StorageError, save_anvil_checkpoint};
 use revy_voxel_semantic::{ChunkColumn, ChunkPos, ItemStack};
 use std::collections::BTreeMap;
-use std::fs;
 use std::path::Path;
 
 pub(crate) const JE_1_18_2_DATA_VERSION: i32 = 2975;
@@ -47,8 +46,12 @@ impl RustStoragePlugin for Je1182StoragePlugin {
     }
 
     fn load_snapshot(&self, world_dir: &Path) -> Result<Option<WorldSnapshot>, StorageError> {
+        let Some(world) = AnvilWorld::open(world_dir)? else {
+            return Ok(None);
+        };
+        let world_dir = world.path();
         let level_path = world_dir.join(LEVEL_DAT);
-        if !level_path.exists() {
+        if !level_path.try_exists()? {
             return Ok(None);
         }
         let meta = level::read_level_dat(&level_path)?;
@@ -67,15 +70,24 @@ impl RustStoragePlugin for Je1182StoragePlugin {
         world_dir: &Path,
         snapshot: &WorldSnapshot,
     ) -> Result<(), StorageError> {
-        fs::create_dir_all(world_dir)?;
-        level::write_level_dat(&world_dir.join(LEVEL_DAT), &snapshot.meta)?;
-        region::write_regions(
-            &world_dir.join(REGION_DIR),
-            &chunks_for_save(snapshot),
-            &snapshot.block_entities,
-        )?;
-        playerdata::write_playerdata(&world_dir.join(PLAYERDATA_DIR), &snapshot.players)?;
-        Ok(())
+        save_anvil_checkpoint(world_dir, |stage| {
+            level::write_level_dat(
+                &world_dir.join(LEVEL_DAT),
+                &stage.join(LEVEL_DAT),
+                &snapshot.meta,
+            )?;
+            region::write_regions(
+                &world_dir.join(REGION_DIR),
+                &stage.join(REGION_DIR),
+                &chunks_for_save(snapshot),
+                &snapshot.block_entities,
+            )?;
+            playerdata::write_playerdata(
+                &world_dir.join(PLAYERDATA_DIR),
+                &stage.join(PLAYERDATA_DIR),
+                &snapshot.players,
+            )
+        })
     }
 
     fn import_runtime_state(

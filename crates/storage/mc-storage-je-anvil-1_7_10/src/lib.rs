@@ -7,9 +7,8 @@ mod region;
 #[cfg(test)]
 mod tests;
 
-use mc_storage_common::{StorageAdapter, StorageError};
+use mc_storage_common::{AnvilWorld, StorageAdapter, StorageError, save_anvil_checkpoint};
 use revy_voxel_semantic::WorldSnapshot;
-use std::fs;
 use std::path::Path;
 
 const LEVEL_DAT: &str = "level.dat";
@@ -22,8 +21,12 @@ pub struct Je1710StorageAdapter;
 
 impl StorageAdapter for Je1710StorageAdapter {
     fn load_snapshot(&self, world_dir: &Path) -> Result<Option<WorldSnapshot>, StorageError> {
+        let Some(world) = AnvilWorld::open(world_dir)? else {
+            return Ok(None);
+        };
+        let world_dir = world.path();
         let level_path = world_dir.join(LEVEL_DAT);
-        if !level_path.exists() {
+        if !level_path.try_exists()? {
             return Ok(None);
         }
         let meta = level::read_level_dat(&level_path)?;
@@ -42,14 +45,14 @@ impl StorageAdapter for Je1710StorageAdapter {
         world_dir: &Path,
         snapshot: &WorldSnapshot,
     ) -> Result<(), StorageError> {
-        fs::create_dir_all(world_dir)?;
-        level::write_level_dat(&world_dir.join(LEVEL_DAT), &snapshot.meta)?;
-        region::write_regions(
-            &world_dir.join(REGION_DIR),
-            &snapshot.chunks,
-            &snapshot.block_entities,
-        )?;
-        playerdata::write_playerdata(&world_dir.join(PLAYERDATA_DIR), &snapshot.players)?;
-        Ok(())
+        save_anvil_checkpoint(world_dir, |stage| {
+            level::write_level_dat(&stage.join(LEVEL_DAT), &snapshot.meta)?;
+            region::write_regions(
+                &stage.join(REGION_DIR),
+                &snapshot.chunks,
+                &snapshot.block_entities,
+            )?;
+            playerdata::write_playerdata(&stage.join(PLAYERDATA_DIR), &snapshot.players)
+        })
     }
 }

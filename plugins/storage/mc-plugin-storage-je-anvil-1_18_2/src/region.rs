@@ -11,11 +11,11 @@ const ANVIL_SECTOR_BYTES: usize = 4096;
 const ANVIL_HEADER_BYTES: usize = ANVIL_SECTOR_BYTES * 2;
 
 pub(super) fn write_regions(
-    region_dir: &Path,
+    previous: &Path,
+    destination: &Path,
     chunks: &BTreeMap<ChunkPos, ChunkColumn>,
     block_entities: &BTreeMap<BlockPos, BlockEntityState>,
 ) -> Result<(), StorageError> {
-    fs::create_dir_all(region_dir)?;
     let mut grouped = BTreeMap::<(i32, i32), Vec<&ChunkColumn>>::new();
     for chunk in chunks.values() {
         grouped
@@ -25,9 +25,10 @@ pub(super) fn write_regions(
     }
 
     for ((region_x, region_z), region_chunks) in grouped {
-        let path = region_dir.join(format!("r.{region_x}.{region_z}.mca"));
-        let existing = if path.exists() {
-            read_region_file(&path)?
+        let name = format!("r.{region_x}.{region_z}.mca");
+        let previous_path = previous.join(&name);
+        let existing = if previous_path.try_exists()? {
+            read_region_file(&previous_path)?
         } else {
             BTreeMap::new()
         };
@@ -37,7 +38,7 @@ pub(super) fn write_regions(
             let encoded = chunk_to_nbt(chunk, block_entities, existing_chunk)?;
             merged.insert(chunk.pos, encoded);
         }
-        write_region_file(&path, &merged)?;
+        write_region_file(&destination.join(name), &merged)?;
     }
     Ok(())
 }

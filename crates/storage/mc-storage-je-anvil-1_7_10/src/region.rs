@@ -17,7 +17,6 @@ pub(super) fn write_regions(
     chunks: &BTreeMap<ChunkPos, ChunkColumn>,
     block_entities: &BTreeMap<BlockPos, BlockEntityState>,
 ) -> Result<(), StorageError> {
-    fs::create_dir_all(region_dir)?;
     let mut grouped = BTreeMap::<(i32, i32), Vec<&ChunkColumn>>::new();
     for chunk in chunks.values() {
         grouped

@@ -10,6 +10,8 @@ pub enum StorageError {
     InvalidData(String),
     #[error("plugin error: {0}")]
     Plugin(String),
+    #[error("Anvil checkpoint committed and still needs recovery: {0}")]
+    CheckpointPending(String),
 }
 
 pub trait StorageAdapter: Send + Sync {
@@ -26,3 +28,6 @@ pub trait StorageAdapter: Send + Sync {
     fn save_snapshot(&self, world_dir: &Path, snapshot: &WorldSnapshot)
     -> Result<(), StorageError>;
 }
+mod anvil_checkpoint;
+
+pub use anvil_checkpoint::{AnvilWorld, save_anvil_checkpoint};

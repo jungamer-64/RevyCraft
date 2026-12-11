@@ -67,7 +67,8 @@ fn load_rejects_unexpected_level_data_version() -> Result<(), StorageError> {
     let temp_dir = tempdir()?;
     let world_dir = temp_dir.path().join("world");
     fs::create_dir_all(&world_dir)?;
-    level::write_level_dat(&world_dir.join("level.dat"), &sample_meta())?;
+    let level_dat = world_dir.join("level.dat");
+    level::write_level_dat(&level_dat, &level_dat, &sample_meta())?;
 
     let mut root = read_gzip_nbt(&world_dir.join("level.dat"))?;
     let data = compound_mut(&mut root, "Data")?;
@@ -88,7 +89,8 @@ fn load_rejects_unsupported_block_entities() -> Result<(), StorageError> {
     let temp_dir = tempdir()?;
     let world_dir = temp_dir.path().join("world");
     fs::create_dir_all(&world_dir)?;
-    level::write_level_dat(&world_dir.join("level.dat"), &sample_meta())?;
+    let level_dat = world_dir.join("level.dat");
+    level::write_level_dat(&level_dat, &level_dat, &sample_meta())?;
 
     let block_entity = NbtTag::Compound(BTreeMap::from([
         (
@@ -123,7 +125,8 @@ fn load_rejects_player_items_with_tags() -> Result<(), StorageError> {
     let temp_dir = tempdir()?;
     let world_dir = temp_dir.path().join("world");
     fs::create_dir_all(&world_dir)?;
-    level::write_level_dat(&world_dir.join("level.dat"), &sample_meta())?;
+    let level_dat = world_dir.join("level.dat");
+    level::write_level_dat(&level_dat, &level_dat, &sample_meta())?;
 
     let player_id = Uuid::from_u128(0x1234);
     write_player_fixture(
@@ -147,7 +150,8 @@ fn load_rejects_non_overworld_players() -> Result<(), StorageError> {
     let temp_dir = tempdir()?;
     let world_dir = temp_dir.path().join("world");
     fs::create_dir_all(&world_dir)?;
-    level::write_level_dat(&world_dir.join("level.dat"), &sample_meta())?;
+    let level_dat = world_dir.join("level.dat");
+    level::write_level_dat(&level_dat, &level_dat, &sample_meta())?;
 
     let player_id = Uuid::from_u128(0x5678);
     write_player_fixture(

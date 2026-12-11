@@ -2429,6 +2429,7 @@ name = "mc-storage-common"
 version = "0.1.0"
 dependencies = [
  "revy-voxel-semantic",
+ "tempfile",
  "thiserror",
 ]
 

@@ -15,28 +15,31 @@ pub fn handle_storage_request<P: RustStoragePlugin>(
         StorageRequest::LoadSnapshot { world_dir } => plugin
             .load_snapshot(Path::new(&world_dir))
             .map(StorageResponse::Snapshot)
-            .map_err(storage_error_to_string),
+            .or_else(map_storage_error),
         StorageRequest::SaveSnapshot {
             world_dir,
             snapshot,
         } => plugin
             .save_snapshot(Path::new(&world_dir), &snapshot)
             .map(|()| StorageResponse::Empty)
-            .map_err(storage_error_to_string),
+            .or_else(map_storage_error),
         StorageRequest::ExportRuntimeState { world_dir } => plugin
             .export_runtime_state(Path::new(&world_dir))
             .map(StorageResponse::Snapshot)
-            .map_err(storage_error_to_string),
+            .or_else(map_storage_error),
         StorageRequest::ImportRuntimeState {
             world_dir,
             snapshot,
         } => plugin
             .import_runtime_state(Path::new(&world_dir), &snapshot)
             .map(|()| StorageResponse::Empty)
-            .map_err(storage_error_to_string),
+            .or_else(map_storage_error),
     }
 }
 
-fn storage_error_to_string(error: StorageError) -> String {
-    error.to_string()
+fn map_storage_error(error: StorageError) -> Result<StorageResponse, String> {
+    match error {
+        StorageError::CheckpointPending(message) => Ok(StorageResponse::CheckpointPending(message)),
+        error => Err(error.to_string()),
+    }
 }

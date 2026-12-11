@@ -32,9 +32,13 @@ pub(super) fn read_level_dat(path: &Path) -> Result<WorldMeta, StorageError> {
     })
 }
 
-pub(super) fn write_level_dat(path: &Path, meta: &WorldMeta) -> Result<(), StorageError> {
-    let existing_root = if path.exists() {
-        Some(read_gzip_nbt(path)?)
+pub(super) fn write_level_dat(
+    previous: &Path,
+    destination: &Path,
+    meta: &WorldMeta,
+) -> Result<(), StorageError> {
+    let existing_root = if previous.try_exists()? {
+        Some(read_gzip_nbt(previous)?)
     } else {
         None
     };
@@ -91,7 +95,7 @@ pub(super) fn write_level_dat(path: &Path, meta: &WorldMeta) -> Result<(), Stora
     }
 
     root.insert("Data".to_string(), NbtTag::Compound(data));
-    write_gzip_nbt(path, "", &NbtTag::Compound(root))
+    write_gzip_nbt(destination, "", &NbtTag::Compound(root))
 }
 
 fn validate_data_version(data: &BTreeMap<String, NbtTag>) -> Result<(), StorageError> {

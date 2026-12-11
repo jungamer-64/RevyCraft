@@ -275,11 +275,7 @@ impl ProfileArtifactKindOps for StorageArtifactOps {
         update: &PreparedProfileArtifactUpdate<Self::ProfileId, Self::Generation>,
         runtime: &RuntimeReloadContext,
     ) -> Result<bool, RuntimeError> {
-        import_storage_runtime_state(
-            &update.plugin_id,
-            &update.generation,
-            runtime,
-        )
+        import_storage_runtime_state(&update.plugin_id, &update.generation, runtime)
     }
 
     fn validation_failure_message(

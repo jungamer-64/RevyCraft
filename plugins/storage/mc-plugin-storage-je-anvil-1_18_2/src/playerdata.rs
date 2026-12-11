@@ -13,18 +13,19 @@ use uuid::Uuid;
 const PLAYERDATA_OFFHAND_SLOT: i8 = 40;
 
 pub(super) fn write_playerdata(
-    playerdata_dir: &Path,
+    previous: &Path,
+    destination: &Path,
     players: &BTreeMap<PlayerId, PlayerSnapshot>,
 ) -> Result<(), StorageError> {
-    fs::create_dir_all(playerdata_dir)?;
     for player in players.values() {
-        let path = playerdata_dir.join(format!("{}.dat", player.id.0.hyphenated()));
-        let root = if path.exists() {
-            merge_player_nbt(read_gzip_nbt(&path)?, player)?
+        let name = format!("{}.dat", player.id.0.hyphenated());
+        let previous_path = previous.join(&name);
+        let root = if previous_path.try_exists()? {
+            merge_player_nbt(read_gzip_nbt(&previous_path)?, player)?
         } else {
             player_to_nbt(player)?
         };
-        write_gzip_nbt(&path, "", &root)?;
+        write_gzip_nbt(&destination.join(name), "", &root)?;
     }
     Ok(())
 }

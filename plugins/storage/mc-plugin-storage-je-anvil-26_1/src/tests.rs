@@ -17,7 +17,7 @@ fn level_dat_roundtrip_uses_26_1_metadata() -> Result<(), StorageError> {
     let temp_dir = tempdir()?;
     let level_path = temp_dir.path().join("level.dat");
 
-    level::write_level_dat(&level_path, &sample_meta())?;
+    level::write_level_dat(&level_path, &level_path, &sample_meta())?;
 
     let root = read_gzip_nbt(&level_path)?;
     let data = compound_field(super::nbt::as_compound(&root)?, "Data")?;

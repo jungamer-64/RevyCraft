@@ -448,9 +448,16 @@ impl StorageInvocation {
 
 impl StorageGeneration {
     pub(crate) fn invoke(&self, request: &StorageRequest) -> Result<StorageResponse, StorageError> {
-        self.invocation
+        let response = self
+            .invocation
             .invoke(&self.plugin_id, request, self.buffer_limits)
-            .map_err(StorageError::Plugin)
+            .map_err(StorageError::Plugin)?;
+        match response {
+            StorageResponse::CheckpointPending(message) => {
+                Err(StorageError::CheckpointPending(message))
+            }
+            response => Ok(response),
+        }
     }
 }
 

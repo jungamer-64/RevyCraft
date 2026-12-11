@@ -11,6 +11,8 @@ use revy_voxel_semantic::{
     CapabilityAnnouncement, StorageCapability, StorageProfileId, WorldSnapshot,
 };
 
+const STORAGE_FLAG_CHECKPOINT_PENDING: u16 = 0x0002;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub enum StorageOpCode {
@@ -83,6 +85,8 @@ pub enum StorageResponse {
     CapabilitySet(CapabilityAnnouncement<StorageCapability>),
     Snapshot(Option<WorldSnapshot>),
     Empty,
+    /// A checkpoint was committed, but file publication must be completed before further access.
+    CheckpointPending(String),
 }
 
 /// Encodes a storage request into the plugin protocol envelope.
@@ -144,14 +148,21 @@ pub fn encode_storage_response(
     response: &StorageResponse,
 ) -> Result<Vec<u8>, ProtocolCodecError> {
     let mut payload = Encoder::default();
-    encode_storage_response_payload(&mut payload, request.op_code(), response)?;
+    let flags = if let StorageResponse::CheckpointPending(message) = response {
+        validate_checkpoint_operation(request.op_code())?;
+        payload.write_string(message)?;
+        PROTOCOL_FLAG_RESPONSE | STORAGE_FLAG_CHECKPOINT_PENDING
+    } else {
+        encode_storage_response_payload(&mut payload, request.op_code(), response)?;
+        PROTOCOL_FLAG_RESPONSE
+    };
     let payload = payload.into_inner();
     encode_envelope(
         EnvelopeHeader {
             abi: CURRENT_PLUGIN_ABI,
             plugin_kind: PluginKind::Storage,
             op_code: request.op_code() as u8,
-            flags: PROTOCOL_FLAG_RESPONSE,
+            flags,
             payload_len: u32::try_from(payload.len())
                 .map_err(|_| ProtocolCodecError::LengthOverflow)?,
         },
@@ -186,9 +197,26 @@ pub fn decode_storage_response(
         ));
     }
     let mut decoder = Decoder::new(payload);
-    let response = decode_storage_response_payload(&mut decoder, request.op_code())?;
+    let response = if header.flags & STORAGE_FLAG_CHECKPOINT_PENDING != 0 {
+        validate_checkpoint_operation(request.op_code())?;
+        StorageResponse::CheckpointPending(decoder.read_string()?)
+    } else {
+        decode_storage_response_payload(&mut decoder, request.op_code())?
+    };
     decoder.finish()?;
     Ok(response)
+}
+
+fn validate_checkpoint_operation(op_code: StorageOpCode) -> Result<(), ProtocolCodecError> {
+    match op_code {
+        StorageOpCode::LoadSnapshot
+        | StorageOpCode::SaveSnapshot
+        | StorageOpCode::ExportRuntimeState
+        | StorageOpCode::ImportRuntimeState => Ok(()),
+        StorageOpCode::Describe | StorageOpCode::CapabilitySet => Err(
+            ProtocolCodecError::InvalidValue("pending checkpoint response requires world access"),
+        ),
+    }
 }
 
 #[cfg(test)]
@@ -262,6 +290,21 @@ mod tests {
         let encoded = encode_storage_response(&request, &response).expect("response should encode");
         let decoded = decode_storage_response(&request, &encoded).expect("response should decode");
         assert_eq!(decoded, response);
+    }
+
+    #[test]
+    fn committed_checkpoint_error_survives_the_plugin_boundary()
+    -> Result<(), super::ProtocolCodecError> {
+        let request = StorageRequest::SaveSnapshot {
+            world_dir: "world".to_string(),
+            snapshot: sample_snapshot(),
+        };
+        let response =
+            StorageResponse::CheckpointPending("region publication interrupted".to_string());
+        let encoded = encode_storage_response(&request, &response)?;
+        assert_eq!(decode_storage_response(&request, &encoded)?, response);
+        assert!(encode_storage_response(&StorageRequest::Describe, &response).is_err());
+        Ok(())
     }
 
     #[test]

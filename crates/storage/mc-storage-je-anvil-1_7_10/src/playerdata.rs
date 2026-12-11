@@ -17,7 +17,6 @@ pub(super) fn write_playerdata(
     playerdata_dir: &Path,
     players: &BTreeMap<PlayerId, PlayerSnapshot>,
 ) -> Result<(), StorageError> {
-    fs::create_dir_all(playerdata_dir)?;
     for player in players.values() {
         let path = playerdata_dir.join(format!("{}.dat", player.id.0.hyphenated()));
         let root = player_to_nbt(player);
